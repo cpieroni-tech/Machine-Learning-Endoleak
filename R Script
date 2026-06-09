@@ -1,0 +1,1624 @@
+# Libraries -------------------------------------------------------------------------------------------------------
+library(tidyverse)
+library(readxl)
+library(gtsummary)
+library(ranger)
+library(janitor)
+library(dplyr)
+library(xgboost)
+library(pROC)
+library(caret)
+library(jtools)
+library(mice)
+library(dtplyr)
+library(UpSetR)
+library(naniar)
+library(glmnet)
+library(yardstick)
+library(ranger)
+library(xgboost)
+library(naivebayes)
+library(Rfast2)
+library(e1071)
+library(ROSE)
+library(doFuture)
+
+options(future.fork.enable = TRUE)
+
+set.seed(05101989)
+
+multi_metric <- metric_set(accuracy, sens, spec)
+
+# Data Load -------------------------------------------------------------------------------------------------------
+EVAR_International_PROC_20251001 <- read.csv("EVAR_International_PROC_20251001.csv", header = TRUE)
+EVAR_International_LTF_20251001 <- read.csv("EVAR_International_LTF_20251001.csv", header = TRUE)
+
+
+# Data Clean ------------------------------------------------------------------------------------------------------
+combined_df <- full_join(
+  EVAR_International_PROC_20251001 |>
+    select("PATIENTID", "PRIMPROCID"),
+  EVAR_International_LTF_20251001 |>
+    select("PATIENTID", "PRIMPROCID", "LTF_ID", "LTF_DAYS", starts_with("LTF_ENDOLEAK")),
+  by = join_by("PATIENTID", "PRIMPROCID")
+) |>
+  # filter(!is.na(LTF_DAYS)) |>
+  group_by(PATIENTID, PRIMPROCID) |>
+  summarize(
+    noLTF = all(is.na(LTF_DAYS)),
+    anyENDO_1 = any(LTF_ENDOLEAK_1, na.rm = TRUE),
+    anyENDO_2 = any(LTF_ENDOLEAK_2, na.rm = TRUE),
+    anyENDO_3 = any(LTF_ENDOLEAK_3, na.rm = TRUE),
+    anyENDO_7 = any(LTF_ENDOLEAK_7, na.rm = TRUE),
+    anyENDO_8 = any(LTF_ENDOLEAK_8, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  mutate(anyENDO = if_else(noLTF, NA, if_any(starts_with("anyENDO"), identity)))
+
+
+# Functions for Cross-Validation ----------------------------------------------------------------------------------
+cv.ranger <- function(folds, df_folds, train_df, type = "preop", ...) {
+  train_df <- train_df |>
+    mutate(predCV = NA)
+
+  for (j in 1:length(folds)) {
+    cv_train_df <- train_df |>
+      filter(rownum %in% as.numeric(unlist(folds[-j])))
+    cv_test_df <- train_df |>
+      filter(rownum %in% as.numeric(unlist(folds[j]))) |>
+      arrange(rownum)
+
+    if (type == "preop") {
+      fit_temp <- ranger(responseENDO ~ SURGYEAR + GENDER + RACE + ETHNICITY + HTCM + WTKG + PREOP_SMOKING +
+        HTN + DIABETES + PRIOR_CAD + COPD + LIVINGSTATUS + PRIOR_ANEURREP + PRIOR_PTASTENT +
+        PREOP_ASA + PREOP_P2Y + PREOP_STATIN + PREOP_BETABLOCKER + PREOP_ANTICOAGULANT_V2 + PREOP_MAXAAADIA +
+        URGENCY + UNFITOAAA + GENHIST + PRIOR_AORSURG_0 + PRIOR_AORSURG_1 + PRIOR_AORSURG_2 +
+        QUIT_SMKG_DIFF + PRIOR_AORSURG_3 + PRIOR_AORSURG_4 + PRIOR_AORSURG_5 + PRIOR_AORSURG_6 +
+        PRIOR_AORSURG_7 + PRIOR_AORSURG_8 + RUCA1 + ADI_NATRANK_MEDIAN + DCI + REGIONID + PRIMARYINSURER +
+        PRIOR_CABG + PRIOR_PCI + PRIOR_BYPASS + PRIOR_CEACAS + PRIOR_CHF + PRIOR_MAJAMP + PREOP_DIALYSIS +
+        PREOP_CREAT + HEMO + PREOP_ACE + HXFAMAAA + PREOP_EF + FUNCSTATUS + PRIOR_CVD + PREOP_DYSRHYTHMIA +
+        AGECAT + SURGMONTH + SURGWEEKDAY + STRESS, data = cv_train_df, probability = TRUE, ...)
+    } else if (type == "intraop") {
+      fit_temp <- ranger(responseENDO ~ SURGYEAR + GENDER + RACE + ETHNICITY + HTCM + WTKG + PREOP_SMOKING +
+        HTN + DIABETES + PRIOR_CAD + COPD + LIVINGSTATUS + PRIOR_ANEURREP + PRIOR_PTASTENT +
+        PREOP_ASA + PREOP_P2Y + PREOP_STATIN + PREOP_BETABLOCKER + PREOP_ANTICOAGULANT_V2 + PREOP_MAXAAADIA +
+        URGENCY + UNFITOAAA + GENHIST + PRIOR_AORSURG_0 + PRIOR_AORSURG_1 + PRIOR_AORSURG_2 +
+        QUIT_SMKG_DIFF + PRIOR_AORSURG_3 + PRIOR_AORSURG_4 + PRIOR_AORSURG_5 + PRIOR_AORSURG_6 +
+        PRIOR_AORSURG_7 + PRIOR_AORSURG_8 + AORMAINDEV + TOTALPROCTIME + CONTRAST + EBL + RENALARTCOV +
+        FLUOROTIME + CONVTOOPEN + COILOCC_0 + COILOCC_1 + COILOCC_2 + COILOCC_3 + COILOCC_4 +
+        COILOCC_5 + COILOCC_6 + DISTALEMBO + RUCA2 + ADI_NATRANK_MEDIAN + DCI + REGIONID + PRIMARYINSURER +
+        PRIOR_CABG + PRIOR_PCI + PRIOR_BYPASS + PRIOR_CEACAS + PRIOR_CHF + PRIOR_MAJAMP + PREOP_DIALYSIS +
+        PREOP_CREAT + HEMO + PREOP_ACE + HXFAMAAA + PREOP_EF + FUNCSTATUS + PRIOR_CVD + PREOP_DYSRHYTHMIA +
+        INTRAOP_COMPLICATIONS + ILIACARTINJ + ILIACFEMTHROMB + AGECAT + SURGMONTH + SURGWEEKDAY +
+        STRESS + ANESTHESIA + SKINPREP + ACCESS_R + ACCESS_L + PROXAOREXT + ILIACEND_R + ILIACEND_L +
+        NUMDEV_L + DEVEND_L + PLANNEDDEV_1_L, data = cv_train_df, probability = TRUE, ...)
+    }
+
+    pred_temp <- predict(fit_temp, data = cv_test_df, type = "response")$predictions[, 2]
+    train_df$predCV[match(cv_test_df$rownum, train_df$rownum)] <- pred_temp
+  }
+  return(train_df)
+}
+
+
+cv.ranger.tuning <- function(folds, df_folds, train_df, param.grid, type = "preop") {
+  train_df <- train_df |>
+    mutate(rownum = row_number())
+
+  plan(multicore, workers = 36)
+
+  param.grid$auc <- foreach(i = 1:nrow(param.grid), .options.future = list(seed = TRUE), .combine = c) %dofuture% {
+    temp_df <- cv.ranger(folds, df_folds, train_df,
+      type = type,
+      splitrule = param.grid$splitrule[i],
+      mtry = param.grid$mtry[i],
+      max.depth = param.grid$max.depth[i],
+      min.node.size = param.grid$min.node.size[i],
+      sample.fraction = param.grid$sample.fraction[i],
+      num.trees = param.grid$num.trees[i]
+    )
+
+    as.numeric((temp_df |> roc_auc(predCV, truth = responseENDO, event_level = "second"))[3])
+  }
+
+  plan(sequential)
+
+  return(param.grid)
+}
+
+
+cv.lasso <- function(folds, df_folds, train_df) {
+  lambda <- seq(1e-05, 1e-07, length.out = 10)
+
+  param.grid <- data.frame(lambda = lambda, auc = NA)
+
+  for (l in 1:length(lambda)) {
+    print(paste0("Starting lambda=", lambda[l]))
+
+    temp_train_df <- train_df |>
+      mutate(predCV = NA)
+
+    for (i in 1:length(folds)) {
+      cv_train_df <- bind_rows(df_folds[-i])
+      cv_test_df <- bind_rows(df_folds[i])
+
+      x <- model.matrix(responseENDO ~ SURGYEAR + GENDER + RACE + ETHNICITY + HTCM + WTKG + PREOP_SMOKING +
+        HTN + DIABETES + PRIOR_CAD + COPD + LIVINGSTATUS + PRIOR_ANEURREP + PRIOR_PTASTENT +
+        PREOP_ASA + PREOP_P2Y + PREOP_STATIN + PREOP_BETABLOCKER + PREOP_ANTICOAGULANT_V2 + PREOP_MAXAAADIA +
+        URGENCY + UNFITOAAA + GENHIST + PRIOR_AORSURG_0 + PRIOR_AORSURG_1 + PRIOR_AORSURG_2 +
+        QUIT_SMKG_DIFF + PRIOR_AORSURG_3 + PRIOR_AORSURG_4 + PRIOR_AORSURG_5 + PRIOR_AORSURG_6 +
+        PRIOR_AORSURG_7 + PRIOR_AORSURG_8 + RUCA1 + ADI_NATRANK_MEDIAN + DCI + REGIONID + PRIMARYINSURER +
+        PRIOR_CABG + PRIOR_PCI + PRIOR_BYPASS + PRIOR_CEACAS + PRIOR_CHF + PRIOR_MAJAMP + PREOP_DIALYSIS +
+        PREOP_CREAT + HEMO + PREOP_ACE + HXFAMAAA + PREOP_EF + FUNCSTATUS + PRIOR_CVD + PREOP_DYSRHYTHMIA +
+        AGECAT + SURGMONTH + SURGWEEKDAY + STRESS, data = cv_train_df)
+
+      y <- cv_train_df |>
+        pull(responseENDO)
+
+      newx <- model.matrix(responseENDO ~ SURGYEAR + GENDER + RACE + ETHNICITY + HTCM + WTKG +
+        PREOP_SMOKING + HTN + DIABETES + PRIOR_CAD + COPD + LIVINGSTATUS + PRIOR_ANEURREP + PRIOR_PTASTENT +
+        PREOP_ASA + PREOP_P2Y + PREOP_STATIN + PREOP_BETABLOCKER + PREOP_ANTICOAGULANT_V2 + PREOP_MAXAAADIA +
+        URGENCY + UNFITOAAA + GENHIST + PRIOR_AORSURG_0 + PRIOR_AORSURG_1 + PRIOR_AORSURG_2 +
+        QUIT_SMKG_DIFF + PRIOR_AORSURG_3 + PRIOR_AORSURG_4 + PRIOR_AORSURG_5 + PRIOR_AORSURG_6 +
+        PRIOR_AORSURG_7 + PRIOR_AORSURG_8 + RUCA1 + ADI_NATRANK_MEDIAN + DCI + REGIONID + PRIMARYINSURER +
+        PRIOR_CABG + PRIOR_PCI + PRIOR_BYPASS + PRIOR_CEACAS + PRIOR_CHF + PRIOR_MAJAMP + PREOP_DIALYSIS +
+        PREOP_CREAT + HEMO + PREOP_ACE + HXFAMAAA + PREOP_EF + FUNCSTATUS + PRIOR_CVD + PREOP_DYSRHYTHMIA +
+        AGECAT + SURGMONTH + SURGWEEKDAY + STRESS, data = cv_test_df)
+
+      fit_temp <- glmnet(x, y, family = "binomial", alpha = 1, lambda = lambda[l], maxit = 500)
+      pred_temp <- exp(predict(fit_temp, newx = newx))
+      temp_train_df[folds[[i]], "predCV"] <- pred_temp
+    }
+
+    param.grid$auc[l] <- as.numeric((temp_train_df |>
+      roc_auc(predCV, truth = responseENDO, event_level = "second"))[3])
+  }
+  return(param.grid)
+}
+
+
+cv.nbayes <- function(folds, df_folds, train_df, ...) {
+  train_df <- train_df |>
+    mutate(predCV = NA)
+
+  for (i in 1:length(folds)) {
+    cv_train_df <- bind_rows(df_folds[-i])
+    cv_test_df <- bind_rows(df_folds[i])
+
+    fit_temp <- naive_bayes(responseENDO ~ SURGYEAR + GENDER + RACE + ETHNICITY + HTCM + WTKG + PREOP_SMOKING +
+      HTN + DIABETES + PRIOR_CAD + COPD + LIVINGSTATUS + PRIOR_ANEURREP + PRIOR_PTASTENT + PREOP_ASA +
+      PREOP_P2Y + PREOP_STATIN + PREOP_BETABLOCKER + PREOP_ANTICOAGULANT_V2 + PREOP_MAXAAADIA +
+      URGENCY + UNFITOAAA + GENHIST + PRIOR_AORSURG_0 + PRIOR_AORSURG_1 + PRIOR_AORSURG_2 + QUIT_SMKG_DIFF +
+      PRIOR_AORSURG_3 + PRIOR_AORSURG_4 + PRIOR_AORSURG_5 + PRIOR_AORSURG_6 + PRIOR_AORSURG_7 +
+      PRIOR_AORSURG_8 + RUCA1 + ADI_NATRANK_MEDIAN + DCI + REGIONID + PRIMARYINSURER + PRIOR_CABG +
+      PRIOR_PCI + PRIOR_BYPASS + PRIOR_CEACAS + PRIOR_CHF + PRIOR_MAJAMP + PREOP_DIALYSIS + PREOP_CREAT +
+      HEMO + PREOP_ACE + HXFAMAAA + PREOP_EF + FUNCSTATUS + PRIOR_CVD + PREOP_DYSRHYTHMIA + AGECAT +
+      SURGMONTH + SURGWEEKDAY + STRESS, data = cv_train_df, laplace = 0.01, usekernel = TRUE)
+
+    pred_temp <- predict(fit_temp, newdata = cv_test_df, type = "prob")[, 2]
+    train_df[as.numeric(folds[[i]]), "predCV"] <- pred_temp
+  }
+  return(train_df)
+}
+
+
+# Pre-Op Model ----------------------------------------------------------------------------------------------------
+preop_df <- left_join(
+  EVAR_International_PROC_20251001 |>
+    select(
+      # Highest priority
+      AGE, SURGYEAR, GENDER, RACE, ETHNICITY, HTCM, WTKG, PREOP_SMOKING, HTN,
+      DIABETES, PRIOR_CAD, COPD, LIVINGSTATUS, PRIOR_ANEURREP, PRIOR_PTASTENT, PREOP_ASA, PREOP_P2Y,
+      PREOP_STATIN, PREOP_BETABLOCKER, PREOP_ANTICOAGULANT_V2, PREOP_MAXAAADIA, URGENCY, UNFITOAAA,
+      GENHIST, PRIOR_AORSURG_0, PRIOR_AORSURG_1, PRIOR_AORSURG_2, QUIT_SMKG_YEAR,
+      PRIOR_AORSURG_3, PRIOR_AORSURG_4, PRIOR_AORSURG_5, PRIOR_AORSURG_6, PRIOR_AORSURG_7, PRIOR_AORSURG_8,
+      # Medium priority
+      RUCA1, RUCA2, ADI_NATRANK_MEDIAN, DCI, REGIONID, PRIMARYINSURER, PRIOR_CABG, PRIOR_PCI, PRIOR_BYPASS,
+      PRIOR_CEACAS, PRIOR_CHF, PRIOR_MAJAMP, PREOP_DIALYSIS, PREOP_CREAT, HEMO, PREOP_ACE, HXFAMAAA, PREOP_EF,
+      FUNCSTATUS, PRIOR_CVD, PREOP_DYSRHYTHMIA,
+      # Low priority
+      PATIENTID, PRIMPROCID, CENTERID, PHYSICIANID, AGECAT, SURGMONTH, SURGWEEKDAY, STRESS,
+      LEAKATCOMPNONE = LEAKATCOMP_0, LEAKATCOMP_1, LEAKATCOMP_2, LEAKATCOMP_3, LEAKATCOMP_7, LEAKATCOMP_8,
+    ) |>
+    mutate(
+      across(
+        c(
+          RUCA1, RUCA2, DCI, REGIONID, CENTERID, PHYSICIANID, AGECAT, GENDER, RACE, ETHNICITY, PRIMARYINSURER,
+          PREOP_SMOKING, HTN, DIABETES, PRIOR_CAD, PRIOR_CABG, PRIOR_PCI, PRIOR_CHF, COPD, PREOP_DIALYSIS,
+          STRESS, LIVINGSTATUS, PRIOR_BYPASS, PRIOR_CEACAS, PRIOR_ANEURREP, PRIOR_PTASTENT, PRIOR_MAJAMP, PREOP_ASA,
+          PREOP_P2Y, PREOP_STATIN, PREOP_BETABLOCKER, PREOP_ACE, PREOP_ANTICOAGULANT_V2, HXFAMAAA, PREOP_EF, URGENCY,
+          UNFITOAAA, FUNCSTATUS, PRIOR_CVD, PREOP_DYSRHYTHMIA, GENHIST, SURGMONTH, SURGWEEKDAY
+        ),
+        factor
+      )
+    ),
+  combined_df,
+  by = join_by("PATIENTID", "PRIMPROCID")
+) |>
+  filter(!is.na(LEAKATCOMPNONE)) |>
+  filter(!if_all(starts_with("LEAKATCOMP_"), is.na)) |>
+  mutate(LEAKATCOMP = if_any(starts_with("LEAKATCOMP_"), ~ . == 1)) |>
+  mutate(
+    responseENDO = !(
+      if_all(LEAKATCOMP_1:LEAKATCOMP_8, ~ . == 0) &
+        (is.na(anyENDO) | !anyENDO)
+    )
+  ) |>
+  mutate(QUIT_SMKG_YEAR = if_else(QUIT_SMKG_YEAR <= 1934 | QUIT_SMKG_YEAR >= 2026, NA, QUIT_SMKG_YEAR)) |>
+  mutate(across(starts_with("RETX_INDI"), ~ replace_na(.x, "0"))) |>
+  mutate(QUIT_SMKG_DIFF = SURGYEAR - QUIT_SMKG_YEAR) |>
+  mutate(QUIT_SMKG_DIFF = if_else(QUIT_SMKG_DIFF < 0 | is.na(QUIT_SMKG_DIFF), -999, QUIT_SMKG_DIFF)) |>
+  select(-QUIT_SMKG_YEAR) |>
+  filter(!(LEAKATCOMP == FALSE & is.na(anyENDO))) |>
+  mutate(GENDER = fct_drop(if_else(GENDER == "99", NA, GENDER))) |>
+  mutate(responseENDO = factor(responseENDO))
+
+
+## Complete Case Analyses ------------------------------------------------------------------------------------------
+cc_preop_df <- preop_df |>
+  drop_na()
+
+
+### Data Splitting --------------------------------------------------------------------------------------------------
+pos_ind <- which(cc_preop_df$responseENDO == "TRUE")
+neg_ind <- which(cc_preop_df$responseENDO == "FALSE")
+
+train_ind <- c(
+  sample(neg_ind, size = round(.80 * length(neg_ind)), replace = FALSE),
+  sample(pos_ind, size = round(.80 * length(pos_ind)), replace = FALSE)
+)
+test_ind <- c(setdiff(neg_ind, train_ind), setdiff(pos_ind, train_ind))
+
+train_df <- cc_preop_df[train_ind, ]
+test_df <- cc_preop_df[test_ind, ]
+
+folds <- caret::createFolds(train_ind, k = 10, list = TRUE, returnTrain = FALSE)
+n_folds <- sapply(folds, length)
+
+fold_ind <- numeric(nrow(train_df))
+for (i in 1:length(folds)) {
+  fold_ind[folds[[i]]] <- i
+}
+
+df_folds <- lapply(folds, \(x) cc_preop_df[x, ])
+
+res_df <- test_df |>
+  select(responseENDO)
+
+xgb.train_df <- xgb.DMatrix(
+  train_df |>
+    select(
+      SURGYEAR, GENDER, RACE, ETHNICITY, HTCM, WTKG, PREOP_SMOKING, HTN, DIABETES, PRIOR_CAD,
+      COPD, LIVINGSTATUS, PRIOR_ANEURREP, PRIOR_PTASTENT, PREOP_ASA, PREOP_P2Y, PREOP_STATIN, PREOP_BETABLOCKER,
+      PREOP_ANTICOAGULANT_V2, PREOP_MAXAAADIA, URGENCY, UNFITOAAA, GENHIST, PRIOR_AORSURG_0, PRIOR_AORSURG_1,
+      PRIOR_AORSURG_2, QUIT_SMKG_DIFF, PRIOR_AORSURG_3, PRIOR_AORSURG_4, PRIOR_AORSURG_5, PRIOR_AORSURG_6,
+      PRIOR_AORSURG_7, PRIOR_AORSURG_8, RUCA1, ADI_NATRANK_MEDIAN, DCI, REGIONID, PRIMARYINSURER, PRIOR_CABG,
+      PRIOR_PCI, PRIOR_BYPASS, PRIOR_CEACAS, PRIOR_CHF, PRIOR_MAJAMP, PREOP_DIALYSIS, PREOP_CREAT, HEMO,
+      PREOP_ACE, HXFAMAAA, PREOP_EF, FUNCSTATUS, PRIOR_CVD, PREOP_DYSRHYTHMIA, AGECAT, SURGMONTH, SURGWEEKDAY, STRESS
+    ),
+  label = as.numeric(train_df$responseENDO) - 1
+)
+xgb.test_df <- xgb.DMatrix(
+  test_df |>
+    select(
+      SURGYEAR, GENDER, RACE, ETHNICITY, HTCM, WTKG, PREOP_SMOKING, HTN, DIABETES, PRIOR_CAD,
+      COPD, LIVINGSTATUS, PRIOR_ANEURREP, PRIOR_PTASTENT, PREOP_ASA, PREOP_P2Y, PREOP_STATIN, PREOP_BETABLOCKER,
+      PREOP_ANTICOAGULANT_V2, PREOP_MAXAAADIA, URGENCY, UNFITOAAA, GENHIST, PRIOR_AORSURG_0, PRIOR_AORSURG_1,
+      PRIOR_AORSURG_2, QUIT_SMKG_DIFF, PRIOR_AORSURG_3, PRIOR_AORSURG_4, PRIOR_AORSURG_5, PRIOR_AORSURG_6,
+      PRIOR_AORSURG_7, PRIOR_AORSURG_8, RUCA1, ADI_NATRANK_MEDIAN, DCI, REGIONID, PRIMARYINSURER, PRIOR_CABG,
+      PRIOR_PCI, PRIOR_BYPASS, PRIOR_CEACAS, PRIOR_CHF, PRIOR_MAJAMP, PREOP_DIALYSIS, PREOP_CREAT, HEMO,
+      PREOP_ACE, HXFAMAAA, PREOP_EF, FUNCSTATUS, PRIOR_CVD, PREOP_DYSRHYTHMIA, AGECAT, SURGMONTH, SURGWEEKDAY, STRESS
+    ),
+  label = as.numeric(test_df$responseENDO) - 1
+)
+
+
+### Random Forest ---------------------------------------------------------------------------------------------------
+cc.preop.ranger.param.grid <- expand.grid(
+  splitrule = c("extratrees"),
+  mtry = c(10, 15, 20),
+  max.depth = c(6, 8, 10),
+  min.node.size = c(5, 10),
+  sample.fraction = c(0.3, 0.4, 0.5),
+  num.trees = c(200)
+)
+
+cc.ranger.tune <- cv.ranger.tuning(folds, df_folds, train_df, cc.preop.ranger.param.grid, type = "preop")
+
+cc.ranger.ind <- which.max(cc.ranger.tune$auc)
+
+cc.ranger.fit <- ranger(
+  responseENDO ~ SURGYEAR + GENDER + RACE + ETHNICITY + HTCM + WTKG + PREOP_SMOKING + HTN + DIABETES + PRIOR_CAD +
+    COPD + LIVINGSTATUS + PRIOR_ANEURREP + PRIOR_PTASTENT + PREOP_ASA + PREOP_P2Y + PREOP_STATIN + PREOP_BETABLOCKER +
+    PREOP_ANTICOAGULANT_V2 + PREOP_MAXAAADIA + URGENCY + UNFITOAAA + GENHIST + PRIOR_AORSURG_0 + PRIOR_AORSURG_1 +
+    PRIOR_AORSURG_2 + QUIT_SMKG_DIFF + PRIOR_AORSURG_3 + PRIOR_AORSURG_4 + PRIOR_AORSURG_5 + PRIOR_AORSURG_6 +
+    PRIOR_AORSURG_7 + PRIOR_AORSURG_8 + RUCA1 + ADI_NATRANK_MEDIAN + DCI + REGIONID + PRIMARYINSURER + PRIOR_CABG +
+    PRIOR_PCI + PRIOR_BYPASS + PRIOR_CEACAS + PRIOR_CHF + PRIOR_MAJAMP + PREOP_DIALYSIS + PREOP_CREAT + HEMO +
+    PREOP_ACE + HXFAMAAA + PREOP_EF + FUNCSTATUS + PRIOR_CVD + PREOP_DYSRHYTHMIA + AGECAT + SURGMONTH + SURGWEEKDAY +
+    STRESS,
+  data = train_df, probability = TRUE,
+  splitrule = cc.ranger.tune$splitrule[cc.ranger.ind],
+  mtry = cc.ranger.tune$mtry[cc.ranger.ind],
+  max.depth = cc.ranger.tune$max.depth[cc.ranger.ind],
+  min.node.size = cc.ranger.tune$min.node.size[cc.ranger.ind],
+  sample.fraction = cc.ranger.tune$sample.fraction[cc.ranger.ind],
+  numtrees = 500, importance = "impurity"
+)
+
+cc.ranger.pred <- (predict(cc.ranger.fit, data = test_df)$predictions)[, 2]
+res_df$cc.ranger <- as.numeric(cc.ranger.pred)
+
+
+### Lasso -----------------------------------------------------------------------------------------------------------
+
+x <- model.matrix(
+  responseENDO ~ SURGYEAR + GENDER + RACE + ETHNICITY + HTCM + WTKG + PREOP_SMOKING + HTN + DIABETES + PRIOR_CAD +
+    COPD + LIVINGSTATUS + PRIOR_ANEURREP + PRIOR_PTASTENT + PREOP_ASA + PREOP_P2Y + PREOP_STATIN + PREOP_BETABLOCKER +
+    PREOP_ANTICOAGULANT_V2 + PREOP_MAXAAADIA + URGENCY + UNFITOAAA + GENHIST + PRIOR_AORSURG_0 + PRIOR_AORSURG_1 +
+    PRIOR_AORSURG_2 + QUIT_SMKG_DIFF + PRIOR_AORSURG_3 + PRIOR_AORSURG_4 + PRIOR_AORSURG_5 + PRIOR_AORSURG_6 +
+    PRIOR_AORSURG_7 + PRIOR_AORSURG_8 + RUCA1 + ADI_NATRANK_MEDIAN + DCI + REGIONID + PRIMARYINSURER + PRIOR_CABG +
+    PRIOR_PCI + PRIOR_BYPASS + PRIOR_CEACAS + PRIOR_CHF + PRIOR_MAJAMP + PREOP_DIALYSIS + PREOP_CREAT + HEMO +
+    PREOP_ACE + HXFAMAAA + PREOP_EF + FUNCSTATUS + PRIOR_CVD + PREOP_DYSRHYTHMIA + AGECAT + SURGMONTH + SURGWEEKDAY +
+    STRESS,
+  data = train_df
+)
+
+y <- train_df |>
+  pull(responseENDO)
+
+newx <- model.matrix(
+  responseENDO ~ SURGYEAR + GENDER + RACE + ETHNICITY + HTCM + WTKG + PREOP_SMOKING + HTN + DIABETES + PRIOR_CAD +
+    COPD + LIVINGSTATUS + PRIOR_ANEURREP + PRIOR_PTASTENT + PREOP_ASA + PREOP_P2Y + PREOP_STATIN + PREOP_BETABLOCKER +
+    PREOP_ANTICOAGULANT_V2 + PREOP_MAXAAADIA + URGENCY + UNFITOAAA + GENHIST + PRIOR_AORSURG_0 + PRIOR_AORSURG_1 +
+    PRIOR_AORSURG_2 + QUIT_SMKG_DIFF + PRIOR_AORSURG_3 + PRIOR_AORSURG_4 + PRIOR_AORSURG_5 + PRIOR_AORSURG_6 +
+    PRIOR_AORSURG_7 + PRIOR_AORSURG_8 + RUCA1 + ADI_NATRANK_MEDIAN + DCI + REGIONID + PRIMARYINSURER + PRIOR_CABG +
+    PRIOR_PCI + PRIOR_BYPASS + PRIOR_CEACAS + PRIOR_CHF + PRIOR_MAJAMP + PREOP_DIALYSIS + PREOP_CREAT + HEMO +
+    PREOP_ACE + HXFAMAAA + PREOP_EF + FUNCSTATUS + PRIOR_CVD + PREOP_DYSRHYTHMIA + AGECAT + SURGMONTH + SURGWEEKDAY +
+    STRESS,
+  data = test_df
+)
+
+cc.lasso.fit <- cv.glmnet(x, y, foldid = fold_ind, family = "binomial", 
+                          alpha = 1, lambda = seq(1e-2, 1e-6, length.out = 100))
+
+cc.lasso.pred <- predict(cc.lasso.fit, newx = newx, s = "lambda.min", type = "response")
+res_df$cc.lasso <- as.numeric(cc.lasso.pred)
+
+
+### XGBoost ---------------------------------------------------------------------------------------------------------
+
+param.grid <- expand.grid(
+  max_depth = c(2, 3, 4),
+  min_child_weight = c(1, 2, 3),
+  subsample = c(0.65, 0.7, 0.75, 0.8),
+  eta = c(0.1, 0.125, 0.15),
+  colsample_bytree = c(0.93, 0.95, 0.97),
+  lambda = c(0.1, 0.15, 0.2),
+  alpha = c(0.05, 0.1, 0.15)
+)
+
+param.grid$auc <- numeric(nrow(param.grid))
+
+for (i in 1:nrow(param.grid)) {
+  parameterList <- param.grid[i, ]
+  mod <- xgb.cv(
+    data = xgb.train_df, folds = folds, nrounds = 50, prediction = TRUE, verbose = 0,
+    params = list(
+      objective = "binary:logistic",
+      max_depth = parameterList[["max_depth"]],
+      min_child_weight = parameterList[["min_child_weight"]],
+      subsample = parameterList[["subsample"]],
+      eta = parameterList[["eta"]],
+      colsample_bytree = parameterList[["colsample_bytree"]],
+      lambda = parameterList[["lambda"]],
+      alpha = parameterList[["alpha"]]
+    )
+  )
+  pred_mod <- mod$cv_predict$pred
+  param.grid$auc[i] <- as.numeric(
+    (train_df |>
+      mutate(predCV = as.numeric(pred_mod)) |>
+      roc_auc(predCV, truth = responseENDO, event_level = "second"))[3]
+  )
+}
+
+param.grid.index <- which.max(param.grid$auc)
+
+cc.xgboost <- xgb.train(
+  data = xgb.train_df, nrounds = 50, verbose = 0,
+  params = list(
+    objective = "binary:logistic",
+    max_depth = param.grid$max_depth[param.grid.index],
+    min_child_weight = param.grid$min_child_weight[param.grid.index],
+    subsample = param.grid$subsample[param.grid.index],
+    eta = param.grid$eta[param.grid.index],
+    colsample_bytree = param.grid$colsample_bytree[param.grid.index],
+    lambda = param.grid$lambda[param.grid.index],
+    alpha = param.grid$alpha[param.grid.index]
+  )
+)
+
+res_df$cc.xgboost <- as.numeric(predict(cc.xgboost, newdata = xgb.test_df, type = "response"))
+
+
+### Naive Bayes -----------------------------------------------------------------------------------------------------
+
+# cc.nbayes.fit <- cv.nbayes(folds, df_folds, train_df)
+
+cc.nbayes.fit <- naive_bayes(
+  responseENDO ~ SURGYEAR + GENDER + RACE + ETHNICITY + HTCM + WTKG + PREOP_SMOKING + HTN + DIABETES + PRIOR_CAD +
+    COPD + LIVINGSTATUS + PRIOR_ANEURREP + PRIOR_PTASTENT + PREOP_ASA + PREOP_P2Y + PREOP_STATIN + PREOP_BETABLOCKER +
+    PREOP_ANTICOAGULANT_V2 + PREOP_MAXAAADIA + URGENCY + UNFITOAAA + GENHIST + PRIOR_AORSURG_0 + PRIOR_AORSURG_1 +
+    PRIOR_AORSURG_2 + QUIT_SMKG_DIFF + PRIOR_AORSURG_3 + PRIOR_AORSURG_4 + PRIOR_AORSURG_5 + PRIOR_AORSURG_6 +
+    PRIOR_AORSURG_7 + PRIOR_AORSURG_8 + RUCA1 + ADI_NATRANK_MEDIAN + DCI + REGIONID + PRIMARYINSURER + PRIOR_CABG +
+    PRIOR_PCI + PRIOR_BYPASS + PRIOR_CEACAS + PRIOR_CHF + PRIOR_MAJAMP + PREOP_DIALYSIS + PREOP_CREAT + HEMO +
+    PREOP_ACE + HXFAMAAA + PREOP_EF + FUNCSTATUS + PRIOR_CVD + PREOP_DYSRHYTHMIA + AGECAT + SURGMONTH + SURGWEEKDAY +
+    STRESS,
+  data = train_df, laplace = 0.01, usekernel = TRUE
+)
+
+res_df$cc.nbayes <- as.numeric(predict(cc.nbayes.fit, newdata = test_df, type = "prob")[, 2])
+
+
+### Model Metrics ---------------------------------------------------------------------------------------------------
+
+pred_cols <- c("cc.lasso", "cc.nbayes", "cc.ranger", "cc.xgboost")
+
+pos_prop <- train_df |> 
+  mutate(responseENDO = if_else(responseENDO == "TRUE", 1, 0)) |>
+  pull(responseENDO) |>
+  mean()
+  
+
+res_df <- res_df |>
+  mutate(
+    across(
+      all_of(pred_cols),
+      ~ factor(
+        .x >= quantile(.x, probs = 1 - pos_prop, na.rm = TRUE),
+        levels = c(FALSE, TRUE),
+        labels = c("FALSE", "TRUE")
+      ),
+      .names = "{.col}_pred"
+    )
+  ) 
+
+print("CC Preop Ranger-Lasso-XGBoost-NBayes")
+res_df |> multi_metric(truth = responseENDO, estimate = cc.ranger_pred, event_level = "second")
+res_df |> multi_metric(truth = responseENDO, estimate = cc.lasso_pred, event_level = "second")
+res_df |> multi_metric(truth = responseENDO, estimate = cc.xgboost_pred, event_level = "second")
+res_df |> multi_metric(truth = responseENDO, estimate = cc.nbayes_pred, event_level = "second")
+
+print("CC Preop ROC-AUC Ranger-Lasso-XGBoost-NBayes")
+res_df |> roc_auc(cc.ranger, truth = responseENDO, event_level = "second")
+res_df |> roc_auc(cc.lasso, truth = responseENDO, event_level = "second")
+res_df |> roc_auc(cc.xgboost, truth = responseENDO, event_level = "second")
+res_df |> roc_auc(cc.nbayes, truth = responseENDO, event_level = "second")
+
+print("CC Preop PR-AUC Ranger-Lasso-XGBoost-NBayes")
+res_df |> pr_auc(cc.ranger, truth = responseENDO, event_level = "second")
+res_df |> pr_auc(cc.lasso, truth = responseENDO, event_level = "second")
+res_df |> pr_auc(cc.xgboost, truth = responseENDO, event_level = "second")
+res_df |> pr_auc(cc.nbayes, truth = responseENDO, event_level = "second")
+
+print("CC Preop Brier's Scores Ranger-Lasso-XGBoost-NBayes")
+res_df |> brier_class(cc.ranger, truth = responseENDO, event_level = "second")
+res_df |> brier_class(cc.lasso, truth = responseENDO, event_level = "second")
+res_df |> brier_class(cc.xgboost, truth = responseENDO, event_level = "second")
+res_df |> brier_class(cc.nbayes, truth = responseENDO, event_level = "second")
+
+
+## Upsampled Complete Cases -----------------------------------------------------------------------------------------
+rose_train_df <- ROSE(
+  responseENDO ~ SURGYEAR + GENDER + RACE + ETHNICITY + HTCM + WTKG + PREOP_SMOKING + HTN + DIABETES + PRIOR_CAD +
+    COPD + LIVINGSTATUS + PRIOR_ANEURREP + PRIOR_PTASTENT + PREOP_ASA + PREOP_P2Y + PREOP_STATIN + PREOP_BETABLOCKER +
+    PREOP_ANTICOAGULANT_V2 + PREOP_MAXAAADIA + URGENCY + UNFITOAAA + GENHIST + PRIOR_AORSURG_0 + PRIOR_AORSURG_1 +
+    PRIOR_AORSURG_2 + QUIT_SMKG_DIFF + PRIOR_AORSURG_3 + PRIOR_AORSURG_4 + PRIOR_AORSURG_5 + PRIOR_AORSURG_6 +
+    PRIOR_AORSURG_7 + PRIOR_AORSURG_8 + RUCA1 + ADI_NATRANK_MEDIAN + DCI + REGIONID + PRIMARYINSURER + PRIOR_CABG +
+    PRIOR_PCI + PRIOR_BYPASS + PRIOR_CEACAS + PRIOR_CHF + PRIOR_MAJAMP + PREOP_DIALYSIS + PREOP_CREAT + HEMO +
+    PREOP_ACE + HXFAMAAA + PREOP_EF + FUNCSTATUS + PRIOR_CVD + PREOP_DYSRHYTHMIA + AGECAT + SURGMONTH + SURGWEEKDAY +
+    STRESS, data = train_df, hmult.majo = 0, hmult.mino = 0)$data
+
+
+### Data Splitting --------------------------------------------------------------------------------------------------
+rose_df_folds <- lapply(folds, \(x) rose_train_df[x, ])
+
+rose_res_df <- test_df |>
+  select(responseENDO)
+
+xgb.rose_train_df <- xgb.DMatrix(
+  rose_train_df |>
+    select(
+      SURGYEAR, GENDER, RACE, ETHNICITY, HTCM, WTKG, PREOP_SMOKING, HTN, DIABETES, PRIOR_CAD,
+      COPD, LIVINGSTATUS, PRIOR_ANEURREP, PRIOR_PTASTENT, PREOP_ASA, PREOP_P2Y, PREOP_STATIN, PREOP_BETABLOCKER,
+      PREOP_ANTICOAGULANT_V2, PREOP_MAXAAADIA, URGENCY, UNFITOAAA, GENHIST, PRIOR_AORSURG_0, PRIOR_AORSURG_1,
+      PRIOR_AORSURG_2, QUIT_SMKG_DIFF, PRIOR_AORSURG_3, PRIOR_AORSURG_4, PRIOR_AORSURG_5, PRIOR_AORSURG_6,
+      PRIOR_AORSURG_7, PRIOR_AORSURG_8, RUCA1, ADI_NATRANK_MEDIAN, DCI, REGIONID, PRIMARYINSURER, PRIOR_CABG,
+      PRIOR_PCI, PRIOR_BYPASS, PRIOR_CEACAS, PRIOR_CHF, PRIOR_MAJAMP, PREOP_DIALYSIS, PREOP_CREAT, HEMO,
+      PREOP_ACE, HXFAMAAA, PREOP_EF, FUNCSTATUS, PRIOR_CVD, PREOP_DYSRHYTHMIA, AGECAT, SURGMONTH, SURGWEEKDAY, STRESS
+    ),
+  label = as.numeric(rose_train_df$responseENDO) - 1
+)
+
+
+### Random Forest ---------------------------------------------------------------------------------------------------
+rose.preop.ranger.param.grid <- expand.grid(
+  splitrule = c("extratrees"),
+  mtry = c(6, 7, 8),
+  max.depth = c(30, 40, 0),
+  min.node.size = c(14, 16, 18),
+  sample.fraction = c(0.85, 0.90, 0.95),
+  num.trees = c(200)
+)
+
+rose.ranger.tune <- cv.ranger.tuning(folds, rose_df_folds, rose_train_df, rose.preop.ranger.param.grid, type = "preop")
+
+rose.ranger.ind <- which.max(rose.ranger.tune$auc)
+
+rose.ranger.fit <- ranger(
+  responseENDO ~ SURGYEAR + GENDER + RACE + ETHNICITY + HTCM + WTKG + PREOP_SMOKING + HTN + DIABETES + PRIOR_CAD +
+    COPD + LIVINGSTATUS + PRIOR_ANEURREP + PRIOR_PTASTENT + PREOP_ASA + PREOP_P2Y + PREOP_STATIN + PREOP_BETABLOCKER +
+    PREOP_ANTICOAGULANT_V2 + PREOP_MAXAAADIA + URGENCY + UNFITOAAA + GENHIST + PRIOR_AORSURG_0 + PRIOR_AORSURG_1 +
+    PRIOR_AORSURG_2 + QUIT_SMKG_DIFF + PRIOR_AORSURG_3 + PRIOR_AORSURG_4 + PRIOR_AORSURG_5 + PRIOR_AORSURG_6 +
+    PRIOR_AORSURG_7 + PRIOR_AORSURG_8 + RUCA1 + ADI_NATRANK_MEDIAN + DCI + REGIONID + PRIMARYINSURER + PRIOR_CABG +
+    PRIOR_PCI + PRIOR_BYPASS + PRIOR_CEACAS + PRIOR_CHF + PRIOR_MAJAMP + PREOP_DIALYSIS + PREOP_CREAT + HEMO +
+    PREOP_ACE + HXFAMAAA + PREOP_EF + FUNCSTATUS + PRIOR_CVD + PREOP_DYSRHYTHMIA + AGECAT + SURGMONTH + SURGWEEKDAY +
+    STRESS,
+  data = rose_train_df, probability = TRUE,
+  splitrule = rose.ranger.tune$splitrule[rose.ranger.ind],
+  mtry = rose.ranger.tune$mtry[rose.ranger.ind],
+  max.depth = rose.ranger.tune$max.depth[rose.ranger.ind],
+  min.node.size = rose.ranger.tune$min.node.size[rose.ranger.ind],
+  sample.fraction = rose.ranger.tune$sample.fraction[rose.ranger.ind],
+  numtrees = 500, importance = "impurity"
+)
+
+rose.ranger.pred <- (predict(rose.ranger.fit, data = test_df)$predictions)[, 2]
+rose_res_df$rose.ranger <- as.numeric(rose.ranger.pred)
+
+### Lasso -----------------------------------------------------------------------------------------------------------
+x <- model.matrix(
+  responseENDO ~ SURGYEAR + GENDER + RACE + ETHNICITY + HTCM + WTKG + PREOP_SMOKING + HTN + DIABETES + PRIOR_CAD +
+    COPD + LIVINGSTATUS + PRIOR_ANEURREP + PRIOR_PTASTENT + PREOP_ASA + PREOP_P2Y + PREOP_STATIN + PREOP_BETABLOCKER +
+    PREOP_ANTICOAGULANT_V2 + PREOP_MAXAAADIA + URGENCY + UNFITOAAA + GENHIST + PRIOR_AORSURG_0 + PRIOR_AORSURG_1 +
+    PRIOR_AORSURG_2 + QUIT_SMKG_DIFF + PRIOR_AORSURG_3 + PRIOR_AORSURG_4 + PRIOR_AORSURG_5 + PRIOR_AORSURG_6 +
+    PRIOR_AORSURG_7 + PRIOR_AORSURG_8 + RUCA1 + ADI_NATRANK_MEDIAN + DCI + REGIONID + PRIMARYINSURER + PRIOR_CABG +
+    PRIOR_PCI + PRIOR_BYPASS + PRIOR_CEACAS + PRIOR_CHF + PRIOR_MAJAMP + PREOP_DIALYSIS + PREOP_CREAT + HEMO +
+    PREOP_ACE + HXFAMAAA + PREOP_EF + FUNCSTATUS + PRIOR_CVD + PREOP_DYSRHYTHMIA + AGECAT + SURGMONTH + SURGWEEKDAY +
+    STRESS,
+  data = rose_train_df
+)
+
+y <- rose_train_df |>
+  pull(responseENDO)
+
+
+rose.lasso.fit <- cv.glmnet(x, y, foldid = fold_ind, family = "binomial", 
+                            alpha = 1, lambda = seq(1e-2, 1e-6, length.out = 100))
+
+rose.lasso.pred <- predict(rose.lasso.fit, newx = newx, s = "lambda.min", type = "response")
+rose_res_df$rose.lasso <- as.numeric(rose.lasso.pred)
+
+
+### XGBoost ---------------------------------------------------------------------------------------------------------
+rose.param.grid <- expand.grid(
+  max_depth = c(12, 14, 16, 18),
+  min_child_weight = c(2, 3, 4, 5),
+  subsample = c(0.75, 0.8, 0.85),
+  eta = c(0.1, 0.125, 0.15),
+  colsample_bytree = c(0.85, 0.875, 0.9),
+  lambda = c(0.15, 0.2, 0.25, 0.3),
+  alpha = c(0, 0.05, 0.1, 0.15)
+)
+
+rose.param.grid$auc <- numeric(nrow(rose.param.grid))
+
+for (i in 1:nrow(rose.param.grid)) {
+  parameterList <- rose.param.grid[i, ]
+  mod <- xgb.cv(
+    data = xgb.rose_train_df, folds = folds, nrounds = 50, prediction = TRUE, verbose = FALSE,
+    params = list(
+      objective = "binary:logistic",
+      max_depth = parameterList[["max_depth"]],
+      min_child_weight = parameterList[["min_child_weight"]],
+      subsample = parameterList[["subsample"]],
+      eta = parameterList[["eta"]],
+      colsample_bytree = parameterList[["colsample_bytree"]],
+      lambda = parameterList[["lambda"]],
+      alpha = parameterList[["alpha"]]
+    )
+  )
+  pred_mod <- mod$cv_predict$pred
+  rose.param.grid$auc[i] <- as.numeric(
+    (rose_train_df |>
+      mutate(predCV = as.numeric(pred_mod)) |>
+      roc_auc(predCV, truth = responseENDO, event_level = "second"))[3]
+  )
+}
+
+rose.param.grid.index <- which.max(rose.param.grid$auc)
+
+rose.xgboost <- xgb.train(
+  data = xgb.rose_train_df, nrounds = 50, verbose = 0,
+  params = list(
+    objective = "binary:logistic",
+    max_depth = rose.param.grid$max_depth[rose.param.grid.index],
+    min_child_weight = rose.param.grid$min_child_weight[rose.param.grid.index],
+    subsample = rose.param.grid$subsample[rose.param.grid.index],
+    eta = rose.param.grid$eta[rose.param.grid.index],
+    colsample_bytree = rose.param.grid$colsample_bytree[rose.param.grid.index],
+    lambda = rose.param.grid$lambda[rose.param.grid.index],
+    alpha = rose.param.grid$alpha[rose.param.grid.index]
+  )
+)
+
+rose_res_df$rose.xgboost <- as.numeric(predict(rose.xgboost, newdata = xgb.test_df, type = "response"))
+
+
+### Naive Bayes -----------------------------------------------------------------------------------------------------
+rose.nbayes.fit <- naive_bayes(
+  responseENDO ~ SURGYEAR + GENDER + RACE + ETHNICITY + HTCM + WTKG + PREOP_SMOKING + HTN + DIABETES + PRIOR_CAD +
+    COPD + LIVINGSTATUS + PRIOR_ANEURREP + PRIOR_PTASTENT + PREOP_ASA + PREOP_P2Y + PREOP_STATIN + PREOP_BETABLOCKER +
+    PREOP_ANTICOAGULANT_V2 + PREOP_MAXAAADIA + URGENCY + UNFITOAAA + GENHIST + PRIOR_AORSURG_0 + PRIOR_AORSURG_1 +
+    PRIOR_AORSURG_2 + QUIT_SMKG_DIFF + PRIOR_AORSURG_3 + PRIOR_AORSURG_4 + PRIOR_AORSURG_5 + PRIOR_AORSURG_6 +
+    PRIOR_AORSURG_7 + PRIOR_AORSURG_8 + RUCA1 + ADI_NATRANK_MEDIAN + DCI + REGIONID + PRIMARYINSURER + PRIOR_CABG +
+    PRIOR_PCI + PRIOR_BYPASS + PRIOR_CEACAS + PRIOR_CHF + PRIOR_MAJAMP + PREOP_DIALYSIS + PREOP_CREAT + HEMO +
+    PREOP_ACE + HXFAMAAA + PREOP_EF + FUNCSTATUS + PRIOR_CVD + PREOP_DYSRHYTHMIA + AGECAT + SURGMONTH + SURGWEEKDAY +
+    STRESS,
+  data = rose_train_df, laplace = 0.01, usekernel = TRUE
+)
+
+rose_res_df$rose.nbayes <- as.numeric(predict(rose.nbayes.fit, newdata = test_df, type = "prob")[, 2])
+
+### Model Metrics ---------------------------------------------------------------------------------------------------
+
+pred_cols <- c("rose.lasso", "rose.nbayes", "rose.ranger", "rose.xgboost")
+
+pos_prop <- train_df |> 
+  mutate(responseENDO = if_else(responseENDO == "TRUE", 1, 0)) |>
+  pull(responseENDO) |>
+  mean()
+
+
+rose_res_df <- rose_res_df |>
+  mutate(
+    across(
+      all_of(pred_cols),
+      ~ factor(
+        .x >= quantile(.x, probs = 1 - pos_prop, na.rm = TRUE),
+        levels = c(FALSE, TRUE),
+        labels = c("FALSE", "TRUE")
+      ),
+      .names = "{.col}_pred"
+    )
+  ) 
+
+print("Rose Preop Ranger-Lasso-XGBoost-NBayes")
+rose_res_df |> multi_metric(truth = responseENDO, estimate = rose.ranger_pred, event_level = "second")
+rose_res_df |> multi_metric(truth = responseENDO, estimate = rose.lasso_pred, event_level = "second")
+rose_res_df |> multi_metric(truth = responseENDO, estimate = rose.xgboost_pred, event_level = "second")
+rose_res_df |> multi_metric(truth = responseENDO, estimate = rose.nbayes_pred, event_level = "second")
+
+print("Rose Preop ROC-AUC Ranger-Lasso-XGBoost-NBayes")
+rose_res_df |> roc_auc(rose.ranger, truth = responseENDO, event_level = "second")
+rose_res_df |> roc_auc(rose.lasso, truth = responseENDO, event_level = "second")
+rose_res_df |> roc_auc(rose.xgboost, truth = responseENDO, event_level = "second")
+rose_res_df |> roc_auc(rose.nbayes, truth = responseENDO, event_level = "second")
+
+print("Rose Preop PR-AUC Ranger-Lasso-XGBoost-NBayes")
+rose_res_df |> pr_auc(rose.ranger, truth = responseENDO, event_level = "second")
+rose_res_df |> pr_auc(rose.lasso, truth = responseENDO, event_level = "second")
+rose_res_df |> pr_auc(rose.xgboost, truth = responseENDO, event_level = "second")
+rose_res_df |> pr_auc(rose.nbayes, truth = responseENDO, event_level = "second")
+
+print("Rose Preop Brier's Scores Ranger-Lasso-XGBoost-NBayes")
+rose_res_df |> brier_class(rose.ranger, truth = responseENDO, event_level = "second")
+rose_res_df |> brier_class(rose.lasso, truth = responseENDO, event_level = "second")
+rose_res_df |> brier_class(rose.xgboost, truth = responseENDO, event_level = "second")
+rose_res_df |> brier_class(rose.nbayes, truth = responseENDO, event_level = "second")
+
+
+## Upsampled MICE --------------------------------------------------------------------------------------------------
+
+
+# Intra-Op Model --------------------------------------------------------------------------------------------------
+intraop_df <- left_join(
+  EVAR_International_PROC_20251001 |>
+    select(
+      # Highest priority
+      AGE, SURGYEAR, GENDER, RACE, ETHNICITY, HTCM, WTKG, PREOP_SMOKING, HTN,
+      DIABETES, PRIOR_CAD, COPD, LIVINGSTATUS, PRIOR_ANEURREP, PRIOR_PTASTENT, PREOP_ASA, PREOP_P2Y,
+      PREOP_STATIN, PREOP_BETABLOCKER, PREOP_ANTICOAGULANT_V2, PREOP_MAXAAADIA, URGENCY, UNFITOAAA,
+      GENHIST, PRIOR_AORSURG_0, PRIOR_AORSURG_1, PRIOR_AORSURG_2, QUIT_SMKG_YEAR,
+      PRIOR_AORSURG_3, PRIOR_AORSURG_4, PRIOR_AORSURG_5, PRIOR_AORSURG_6, PRIOR_AORSURG_7, PRIOR_AORSURG_8,
+      AORMAINDEV, TOTALPROCTIME, CONTRAST, EBL, RENALARTCOV, FLUOROTIME, CONVTOOPEN,
+      COILOCC_0, COILOCC_1, COILOCC_2, COILOCC_3, COILOCC_4, COILOCC_5, COILOCC_6, DISTALEMBO,
+      # Medium priority
+      RUCA1, RUCA2, ADI_NATRANK_MEDIAN, DCI, REGIONID, PRIMARYINSURER, PRIOR_CABG, PRIOR_PCI, PRIOR_BYPASS,
+      PRIOR_CEACAS, PRIOR_CHF, PRIOR_MAJAMP, PREOP_DIALYSIS, PREOP_CREAT, HEMO, PREOP_ACE, HXFAMAAA, PREOP_EF,
+      FUNCSTATUS, PRIOR_CVD, PREOP_DYSRHYTHMIA, INTRAOP_COMPLICATIONS, ILIACARTINJ, ILIACFEMTHROMB,
+      # Low priority
+      PATIENTID, PRIMPROCID, CENTERID, PHYSICIANID, AGECAT, SURGMONTH, SURGWEEKDAY, STRESS, ANESTHESIA, SKINPREP,
+      ACCESS_R, ACCESS_L, PROXAOREXT, ILIACEND_R, ILIACEND_L, NUMDEV_L, DEVEND_L, PLANNEDDEV_1_L,
+      LEAKATCOMPNONE = LEAKATCOMP_0, LEAKATCOMP_1, LEAKATCOMP_2, LEAKATCOMP_3, LEAKATCOMP_7, LEAKATCOMP_8,
+    ) |>
+    mutate(
+      across(
+        c(
+          RUCA1, RUCA2, DCI, REGIONID, CENTERID, PHYSICIANID, AGECAT, GENDER, RACE, ETHNICITY, PRIMARYINSURER,
+          PREOP_SMOKING, HTN, DIABETES, PRIOR_CAD, PRIOR_CABG, PRIOR_PCI, PRIOR_CHF, COPD, PREOP_DIALYSIS,
+          STRESS, LIVINGSTATUS, PRIOR_BYPASS, PRIOR_CEACAS, PRIOR_ANEURREP, PRIOR_PTASTENT, PRIOR_MAJAMP, PREOP_ASA,
+          PREOP_P2Y, PREOP_STATIN, PREOP_BETABLOCKER, PREOP_ACE, PREOP_ANTICOAGULANT_V2, HXFAMAAA, PREOP_EF, URGENCY,
+          UNFITOAAA, FUNCSTATUS, PRIOR_CVD, PREOP_DYSRHYTHMIA, GENHIST, SURGMONTH, SURGWEEKDAY, ANESTHESIA, AORMAINDEV,
+          SKINPREP, CONVTOOPEN, ACCESS_R, ACCESS_L, PROXAOREXT, ILIACEND_R, ILIACEND_L,
+          COILOCC_0, COILOCC_1, COILOCC_2, COILOCC_3, COILOCC_4, COILOCC_5, COILOCC_6, NUMDEV_L, DEVEND_L,
+          PLANNEDDEV_1_L, INTRAOP_COMPLICATIONS, RENALARTCOV, ILIACARTINJ, ILIACFEMTHROMB, DISTALEMBO
+        ),
+        factor
+      )
+    ),
+  combined_df,
+  by = join_by("PATIENTID", "PRIMPROCID")
+) |>
+  filter(!is.na(LEAKATCOMPNONE)) |>
+  filter(!if_all(starts_with("LEAKATCOMP_"), is.na)) |>
+  mutate(LEAKATCOMP = if_any(starts_with("LEAKATCOMP_"), ~ . == 1)) |>
+  mutate(
+    responseENDO = !(
+      if_all(LEAKATCOMP_1:LEAKATCOMP_8, ~ . == 0) &
+        (is.na(anyENDO) | !anyENDO)
+    )
+  ) |>
+  mutate(QUIT_SMKG_YEAR = if_else(QUIT_SMKG_YEAR <= 1934 | QUIT_SMKG_YEAR >= 2026, NA, QUIT_SMKG_YEAR)) |>
+  mutate(across(starts_with("RETX_INDI"), ~ replace_na(.x, "0"))) |>
+  mutate(
+    QUIT_SMKG_DIFF = SURGYEAR - QUIT_SMKG_YEAR,
+    DEVEND_L = factor(if_else(is.na(DEVEND_L), "0", DEVEND_L)),
+    PLANNEDDEV_1_L = factor(if_else(is.na(PLANNEDDEV_1_L), "0", PLANNEDDEV_1_L))
+  ) |>
+  mutate(QUIT_SMKG_DIFF = if_else(QUIT_SMKG_DIFF < 0 | is.na(QUIT_SMKG_DIFF), -999, QUIT_SMKG_DIFF)) |>
+  select(-QUIT_SMKG_YEAR) |>
+  filter(!(LEAKATCOMP == FALSE & is.na(anyENDO))) |>
+  mutate(GENDER = fct_drop(if_else(GENDER == "99", NA, GENDER))) |>
+  mutate(responseENDO = factor(responseENDO))
+
+
+## Complete Case Analaysis -----------------------------------------------------------------------------------------
+cc_intraop_df <- intraop_df |>
+  drop_na()
+
+
+### Data Splitting --------------------------------------------------------------------------------------------------
+cc_intraop_pos_ind <- which(cc_intraop_df$responseENDO == "TRUE")
+cc_intraop_neg_ind <- which(cc_intraop_df$responseENDO == "FALSE")
+
+cc_intraop_train_ind <- c(
+  sample(cc_intraop_neg_ind, size = round(.80 * length(cc_intraop_neg_ind)), replace = FALSE),
+  sample(cc_intraop_pos_ind, size = round(.80 * length(cc_intraop_pos_ind)), replace = FALSE)
+)
+cc_intraop_test_ind <- c(
+  setdiff(cc_intraop_neg_ind, cc_intraop_train_ind), 
+  setdiff(cc_intraop_pos_ind, cc_intraop_train_ind)
+)
+
+cc_intraop_train_df <- cc_intraop_df[cc_intraop_train_ind, ]
+cc_intraop_test_df <- cc_intraop_df[cc_intraop_test_ind, ]
+
+cc_intraop_folds <- caret::createFolds(cc_intraop_train_ind, k = 10, list = TRUE, returnTrain = FALSE)
+cc_intraop_n_folds <- sapply(cc_intraop_folds, length)
+
+cc_intraop_fold_ind <- numeric(nrow(cc_intraop_train_df))
+for (i in 1:length(cc_intraop_folds)) {
+  cc_intraop_fold_ind[cc_intraop_folds[[i]]] <- i
+}
+
+cc_intraop_df_folds <- lapply(cc_intraop_folds, \(x) cc_intraop_df[x, ])
+
+cc_intraop_res_df <- cc_intraop_test_df |>
+  select(responseENDO)
+
+xgb.cc_intraop_train_df <- xgb.DMatrix(
+  cc_intraop_train_df |>
+    select(
+      SURGYEAR, GENDER, RACE, ETHNICITY, HTCM, WTKG, PREOP_SMOKING, HTN,
+      DIABETES, PRIOR_CAD, COPD, LIVINGSTATUS, PRIOR_ANEURREP, PRIOR_PTASTENT, PREOP_ASA, PREOP_P2Y,
+      PREOP_STATIN, PREOP_BETABLOCKER, PREOP_ANTICOAGULANT_V2, PREOP_MAXAAADIA, URGENCY, UNFITOAAA,
+      GENHIST, PRIOR_AORSURG_0, PRIOR_AORSURG_1, PRIOR_AORSURG_2, QUIT_SMKG_DIFF,
+      PRIOR_AORSURG_3, PRIOR_AORSURG_4, PRIOR_AORSURG_5, PRIOR_AORSURG_6, PRIOR_AORSURG_7, PRIOR_AORSURG_8,
+      AORMAINDEV, TOTALPROCTIME, CONTRAST, EBL, RENALARTCOV, FLUOROTIME, CONVTOOPEN,
+      COILOCC_0, COILOCC_1, COILOCC_2, COILOCC_3, COILOCC_4, COILOCC_5, COILOCC_6, DISTALEMBO,
+      RUCA2, ADI_NATRANK_MEDIAN, DCI, REGIONID, PRIMARYINSURER, PRIOR_CABG, PRIOR_PCI, PRIOR_BYPASS,
+      PRIOR_CEACAS, PRIOR_CHF, PRIOR_MAJAMP, PREOP_DIALYSIS, PREOP_CREAT, HEMO, PREOP_ACE, HXFAMAAA, PREOP_EF,
+      FUNCSTATUS, PRIOR_CVD, PREOP_DYSRHYTHMIA, INTRAOP_COMPLICATIONS, ILIACARTINJ, ILIACFEMTHROMB,
+      AGECAT, SURGMONTH, SURGWEEKDAY, STRESS, ANESTHESIA, SKINPREP,
+      ACCESS_R, ACCESS_L, PROXAOREXT, ILIACEND_R, ILIACEND_L, NUMDEV_L, DEVEND_L, PLANNEDDEV_1_L
+    ),
+  label = as.numeric(cc_intraop_train_df$responseENDO) - 1
+)
+xgb.cc_intraop_test_df <- xgb.DMatrix(
+  cc_intraop_test_df |>
+    select(
+      SURGYEAR, GENDER, RACE, ETHNICITY, HTCM, WTKG, PREOP_SMOKING, HTN,
+      DIABETES, PRIOR_CAD, COPD, LIVINGSTATUS, PRIOR_ANEURREP, PRIOR_PTASTENT, PREOP_ASA, PREOP_P2Y,
+      PREOP_STATIN, PREOP_BETABLOCKER, PREOP_ANTICOAGULANT_V2, PREOP_MAXAAADIA, URGENCY, UNFITOAAA,
+      GENHIST, PRIOR_AORSURG_0, PRIOR_AORSURG_1, PRIOR_AORSURG_2, QUIT_SMKG_DIFF,
+      PRIOR_AORSURG_3, PRIOR_AORSURG_4, PRIOR_AORSURG_5, PRIOR_AORSURG_6, PRIOR_AORSURG_7, PRIOR_AORSURG_8,
+      AORMAINDEV, TOTALPROCTIME, CONTRAST, EBL, RENALARTCOV, FLUOROTIME, CONVTOOPEN,
+      COILOCC_0, COILOCC_1, COILOCC_2, COILOCC_3, COILOCC_4, COILOCC_5, COILOCC_6, DISTALEMBO,
+      RUCA2, ADI_NATRANK_MEDIAN, DCI, REGIONID, PRIMARYINSURER, PRIOR_CABG, PRIOR_PCI, PRIOR_BYPASS,
+      PRIOR_CEACAS, PRIOR_CHF, PRIOR_MAJAMP, PREOP_DIALYSIS, PREOP_CREAT, HEMO, PREOP_ACE, HXFAMAAA, PREOP_EF,
+      FUNCSTATUS, PRIOR_CVD, PREOP_DYSRHYTHMIA, INTRAOP_COMPLICATIONS, ILIACARTINJ, ILIACFEMTHROMB,
+      AGECAT, SURGMONTH, SURGWEEKDAY, STRESS, ANESTHESIA, SKINPREP,
+      ACCESS_R, ACCESS_L, PROXAOREXT, ILIACEND_R, ILIACEND_L, NUMDEV_L, DEVEND_L, PLANNEDDEV_1_L
+    ),
+  label = as.numeric(cc_intraop_test_df$responseENDO) - 1
+)
+
+
+### Random Forest ---------------------------------------------------------------------------------------------------
+cc.intraop.ranger.param.grid <- expand.grid(
+  splitrule = c("extratrees"),
+  mtry = c(10, 15, 20),
+  max.depth = c(8, 10, 12),
+  min.node.size = c(14, 16, 18),
+  sample.fraction = c(0.85, 0.90, 0.95),
+  num.trees = c(200)
+)
+
+cc.intraop.ranger.tune <- cv.ranger.tuning(cc_intraop_folds, cc_intraop_df_folds, cc_intraop_train_df,
+  cc.intraop.ranger.param.grid,
+  type = "intraop"
+)
+
+cc.intraop.ranger.ind <- which.max(cc.intraop.ranger.tune$auc)
+
+cc.intraop.ranger.fit <- ranger(
+  responseENDO ~ SURGYEAR + GENDER + RACE + ETHNICITY + HTCM + WTKG + PREOP_SMOKING + HTN +
+    DIABETES + PRIOR_CAD + COPD + LIVINGSTATUS + PRIOR_ANEURREP + PRIOR_PTASTENT + PREOP_ASA + PREOP_P2Y +
+    PREOP_STATIN + PREOP_BETABLOCKER + PREOP_ANTICOAGULANT_V2 + PREOP_MAXAAADIA + URGENCY + UNFITOAAA +
+    GENHIST + PRIOR_AORSURG_0 + PRIOR_AORSURG_1 + PRIOR_AORSURG_2 + QUIT_SMKG_DIFF +
+    PRIOR_AORSURG_3 + PRIOR_AORSURG_4 + PRIOR_AORSURG_5 + PRIOR_AORSURG_6 + PRIOR_AORSURG_7 + PRIOR_AORSURG_8 +
+    AORMAINDEV + TOTALPROCTIME + CONTRAST + EBL + RENALARTCOV + FLUOROTIME + CONVTOOPEN +
+    COILOCC_0 + COILOCC_1 + COILOCC_2 + COILOCC_3 + COILOCC_4 + COILOCC_5 + COILOCC_6 + DISTALEMBO +
+    RUCA2 + ADI_NATRANK_MEDIAN + DCI + REGIONID + PRIMARYINSURER + PRIOR_CABG + PRIOR_PCI + PRIOR_BYPASS +
+    PRIOR_CEACAS + PRIOR_CHF + PRIOR_MAJAMP + PREOP_DIALYSIS + PREOP_CREAT + HEMO + PREOP_ACE + HXFAMAAA + PREOP_EF +
+    FUNCSTATUS + PRIOR_CVD + PREOP_DYSRHYTHMIA + INTRAOP_COMPLICATIONS + ILIACARTINJ + ILIACFEMTHROMB +
+    AGECAT + SURGMONTH + SURGWEEKDAY + STRESS + ANESTHESIA + SKINPREP +
+    ACCESS_R + ACCESS_L + PROXAOREXT + ILIACEND_R + ILIACEND_L + NUMDEV_L + DEVEND_L + PLANNEDDEV_1_L,
+  data = cc_intraop_train_df, probability = TRUE,
+  splitrule = cc.intraop.ranger.tune$splitrule[cc.intraop.ranger.ind],
+  mtry = cc.intraop.ranger.tune$mtry[cc.intraop.ranger.ind],
+  max.depth = cc.intraop.ranger.tune$max.depth[cc.intraop.ranger.ind],
+  min.node.size = cc.intraop.ranger.tune$min.node.size[cc.intraop.ranger.ind],
+  sample.fraction = cc.intraop.ranger.tune$sample.fraction[cc.intraop.ranger.ind],
+  numtrees = 500, importance = "impurity"
+)
+
+cc.intraop.ranger.pred <- (predict(cc.intraop.ranger.fit, data = cc_intraop_test_df)$predictions)[, 2]
+cc_intraop_res_df$cc.intraop.ranger <- as.numeric(cc.intraop.ranger.pred)
+
+
+### Lasso -----------------------------------------------------------------------------------------------------------
+
+x <- model.matrix(
+  responseENDO ~ SURGYEAR + GENDER + RACE + ETHNICITY + HTCM + WTKG + PREOP_SMOKING + HTN +
+    DIABETES + PRIOR_CAD + COPD + LIVINGSTATUS + PRIOR_ANEURREP + PRIOR_PTASTENT + PREOP_ASA + PREOP_P2Y +
+    PREOP_STATIN + PREOP_BETABLOCKER + PREOP_ANTICOAGULANT_V2 + PREOP_MAXAAADIA + URGENCY + UNFITOAAA +
+    GENHIST + PRIOR_AORSURG_0 + PRIOR_AORSURG_1 + PRIOR_AORSURG_2 + QUIT_SMKG_DIFF +
+    PRIOR_AORSURG_3 + PRIOR_AORSURG_4 + PRIOR_AORSURG_5 + PRIOR_AORSURG_6 + PRIOR_AORSURG_7 + PRIOR_AORSURG_8 +
+    AORMAINDEV + TOTALPROCTIME + CONTRAST + EBL + RENALARTCOV + FLUOROTIME + CONVTOOPEN +
+    COILOCC_0 + COILOCC_1 + COILOCC_2 + COILOCC_3 + COILOCC_4 + COILOCC_5 + COILOCC_6 + DISTALEMBO +
+    RUCA2 + ADI_NATRANK_MEDIAN + DCI + REGIONID + PRIMARYINSURER + PRIOR_CABG + PRIOR_PCI + PRIOR_BYPASS +
+    PRIOR_CEACAS + PRIOR_CHF + PRIOR_MAJAMP + PREOP_DIALYSIS + PREOP_CREAT + HEMO + PREOP_ACE + HXFAMAAA + PREOP_EF +
+    FUNCSTATUS + PRIOR_CVD + PREOP_DYSRHYTHMIA + INTRAOP_COMPLICATIONS + ILIACARTINJ + ILIACFEMTHROMB +
+    AGECAT + SURGMONTH + SURGWEEKDAY + STRESS + ANESTHESIA + SKINPREP +
+    ACCESS_R + ACCESS_L + PROXAOREXT + ILIACEND_R + ILIACEND_L + NUMDEV_L + DEVEND_L + PLANNEDDEV_1_L,
+  data = cc_intraop_train_df
+)
+
+y <- cc_intraop_train_df |>
+  pull(responseENDO)
+
+newx <- model.matrix(
+  responseENDO ~ SURGYEAR + GENDER + RACE + ETHNICITY + HTCM + WTKG + PREOP_SMOKING + HTN +
+    DIABETES + PRIOR_CAD + COPD + LIVINGSTATUS + PRIOR_ANEURREP + PRIOR_PTASTENT + PREOP_ASA + PREOP_P2Y +
+    PREOP_STATIN + PREOP_BETABLOCKER + PREOP_ANTICOAGULANT_V2 + PREOP_MAXAAADIA + URGENCY + UNFITOAAA +
+    GENHIST + PRIOR_AORSURG_0 + PRIOR_AORSURG_1 + PRIOR_AORSURG_2 + QUIT_SMKG_DIFF +
+    PRIOR_AORSURG_3 + PRIOR_AORSURG_4 + PRIOR_AORSURG_5 + PRIOR_AORSURG_6 + PRIOR_AORSURG_7 + PRIOR_AORSURG_8 +
+    AORMAINDEV + TOTALPROCTIME + CONTRAST + EBL + RENALARTCOV + FLUOROTIME + CONVTOOPEN +
+    COILOCC_0 + COILOCC_1 + COILOCC_2 + COILOCC_3 + COILOCC_4 + COILOCC_5 + COILOCC_6 + DISTALEMBO +
+    RUCA2 + ADI_NATRANK_MEDIAN + DCI + REGIONID + PRIMARYINSURER + PRIOR_CABG + PRIOR_PCI + PRIOR_BYPASS +
+    PRIOR_CEACAS + PRIOR_CHF + PRIOR_MAJAMP + PREOP_DIALYSIS + PREOP_CREAT + HEMO + PREOP_ACE + HXFAMAAA + PREOP_EF +
+    FUNCSTATUS + PRIOR_CVD + PREOP_DYSRHYTHMIA + INTRAOP_COMPLICATIONS + ILIACARTINJ + ILIACFEMTHROMB +
+    AGECAT + SURGMONTH + SURGWEEKDAY + STRESS + ANESTHESIA + SKINPREP +
+    ACCESS_R + ACCESS_L + PROXAOREXT + ILIACEND_R + ILIACEND_L + NUMDEV_L + DEVEND_L + PLANNEDDEV_1_L,
+  data = cc_intraop_test_df
+)
+
+cc.intraop.lasso.fit <- cv.glmnet(x, y,
+  foldid = cc_intraop_fold_ind, family = "binomial",
+  alpha = 1, lambda = seq(1e-2, 1e-6, length.out = 100)
+)
+
+cc.intraop.lasso.pred <- predict(cc.intraop.lasso.fit, newx = newx, s = "lambda.min", type = "response")
+cc_intraop_res_df$cc.intraop.lasso <- as.numeric(cc.intraop.lasso.pred)
+
+
+### XGBoost ---------------------------------------------------------------------------------------------------------
+
+cc.intraop.param.grid <- expand.grid(
+  max_depth = c(3, 4, 5),
+  min_child_weight = c(2, 3, 4),
+  subsample = c(0.7, 0.75, 0.8),
+  eta = c(0.08, 0.1, 0.12),
+  colsample_bytree = c(0.91, 0.93, 0.95, 0.97),
+  lambda = c(0.1, 0.15, 0.2),
+  alpha = c(0.05, 0.1, 0.15)
+)
+
+cc.intraop.param.grid$auc <- numeric(nrow(cc.intraop.param.grid))
+
+for (i in 1:nrow(cc.intraop.param.grid)) {
+  parameterList <- cc.intraop.param.grid[i, ]
+  mod <- xgb.cv(
+    data = xgb.cc_intraop_train_df, folds = cc_intraop_folds, nrounds = 50, prediction = TRUE, verbose = 0,
+    params = list(
+      objective = "binary:logistic",
+      max_depth = parameterList[["max_depth"]],
+      min_child_weight = parameterList[["min_child_weight"]],
+      subsample = parameterList[["subsample"]],
+      eta = parameterList[["eta"]],
+      colsample_bytree = parameterList[["colsample_bytree"]],
+      lambda = parameterList[["lambda"]],
+      alpha = parameterList[["alpha"]]
+    )
+  )
+  pred_mod <- mod$cv_predict$pred
+  cc.intraop.param.grid$auc[i] <- as.numeric(
+    (cc_intraop_train_df |>
+      mutate(predCV = as.numeric(pred_mod)) |>
+      roc_auc(predCV, truth = responseENDO, event_level = "second"))[3]
+  )
+}
+
+cc.intraop.param.grid.index <- which.max(cc.intraop.param.grid$auc)
+
+cc.intraop.xgboost <- xgb.train(
+  data = xgb.cc_intraop_train_df, nrounds = 50, verbose = 0,
+  params = list(
+    objective = "binary:logistic",
+    max_depth = cc.intraop.param.grid$max_depth[cc.intraop.param.grid.index],
+    min_child_weight = cc.intraop.param.grid$min_child_weight[cc.intraop.param.grid.index],
+    subsample = cc.intraop.param.grid$subsample[cc.intraop.param.grid.index],
+    eta = cc.intraop.param.grid$eta[cc.intraop.param.grid.index],
+    colsample_bytree = cc.intraop.param.grid$colsample_bytree[cc.intraop.param.grid.index],
+    lambda = cc.intraop.param.grid$lambda[cc.intraop.param.grid.index],
+    alpha = cc.intraop.param.grid$alpha[cc.intraop.param.grid.index]
+  )
+)
+
+cc_intraop_res_df$cc.intraop.xgboost <- as.numeric(predict(cc.intraop.xgboost, newdata = xgb.cc_intraop_test_df, type = "response"))
+
+
+### Naive Bayes -----------------------------------------------------------------------------------------------------
+
+# cc.intraop.nbayes.tune <- cv.nbayes(cc_intraop_folds, cc_intraop_df_folds, cc_intraop_train_df)
+
+cc.intraop.nbayes.fit <- naive_bayes(
+  responseENDO ~ SURGYEAR + GENDER + RACE + ETHNICITY + HTCM + WTKG + PREOP_SMOKING + HTN +
+    DIABETES + PRIOR_CAD + COPD + LIVINGSTATUS + PRIOR_ANEURREP + PRIOR_PTASTENT + PREOP_ASA + PREOP_P2Y +
+    PREOP_STATIN + PREOP_BETABLOCKER + PREOP_ANTICOAGULANT_V2 + PREOP_MAXAAADIA + URGENCY + UNFITOAAA +
+    GENHIST + PRIOR_AORSURG_0 + PRIOR_AORSURG_1 + PRIOR_AORSURG_2 + QUIT_SMKG_DIFF +
+    PRIOR_AORSURG_3 + PRIOR_AORSURG_4 + PRIOR_AORSURG_5 + PRIOR_AORSURG_6 + PRIOR_AORSURG_7 + PRIOR_AORSURG_8 +
+    AORMAINDEV + TOTALPROCTIME + CONTRAST + EBL + RENALARTCOV + FLUOROTIME + CONVTOOPEN +
+    COILOCC_0 + COILOCC_1 + COILOCC_2 + COILOCC_3 + COILOCC_4 + COILOCC_5 + COILOCC_6 + DISTALEMBO +
+    RUCA2 + ADI_NATRANK_MEDIAN + DCI + REGIONID + PRIMARYINSURER + PRIOR_CABG + PRIOR_PCI + PRIOR_BYPASS +
+    PRIOR_CEACAS + PRIOR_CHF + PRIOR_MAJAMP + PREOP_DIALYSIS + PREOP_CREAT + HEMO + PREOP_ACE + HXFAMAAA + PREOP_EF +
+    FUNCSTATUS + PRIOR_CVD + PREOP_DYSRHYTHMIA + INTRAOP_COMPLICATIONS + ILIACARTINJ + ILIACFEMTHROMB +
+    AGECAT + SURGMONTH + SURGWEEKDAY + STRESS + ANESTHESIA + SKINPREP +
+    ACCESS_R + ACCESS_L + PROXAOREXT + ILIACEND_R + ILIACEND_L + NUMDEV_L + DEVEND_L + PLANNEDDEV_1_L,
+  data = cc_intraop_train_df, laplace = 0.1, usekernel = TRUE
+)
+
+cc_intraop_res_df$cc.intraop.nbayes <- as.numeric(predict(cc.intraop.nbayes.fit, newdata = cc_intraop_test_df, 
+                                                          type = "prob")[, 2])
+
+
+### Model Metrics ---------------------------------------------------------------------------------------------------
+
+pred_cols <- c("cc.intraop.lasso", "cc.intraop.nbayes", "cc.intraop.ranger", "cc.intraop.xgboost")
+
+pos_prop <- cc_intraop_train_df |> 
+  mutate(responseENDO = if_else(responseENDO == "TRUE", 1, 0)) |>
+  pull(responseENDO) |>
+  mean()
+
+
+cc_intraop_res_df <- cc_intraop_res_df |>
+  mutate(
+    across(
+      all_of(pred_cols),
+      ~ factor(
+        .x >= quantile(.x, probs = 1 - pos_prop, na.rm = TRUE),
+        levels = c(FALSE, TRUE),
+        labels = c("FALSE", "TRUE")
+      ),
+      .names = "{.col}_pred"
+    )
+  ) 
+
+print("CC Intraop Ranger-Lasso-XGBoost-NBayes")
+cc_intraop_res_df |> multi_metric(truth = responseENDO, estimate = cc.intraop.ranger_pred, event_level = "second")
+cc_intraop_res_df |> multi_metric(truth = responseENDO, estimate = cc.intraop.lasso_pred, event_level = "second")
+cc_intraop_res_df |> multi_metric(truth = responseENDO, estimate = cc.intraop.xgboost_pred, event_level = "second")
+cc_intraop_res_df |> multi_metric(truth = responseENDO, estimate = cc.intraop.nbayes_pred, event_level = "second")
+
+print("CC Intraop ROC-AUC Ranger-Lasso-XGBoost-NBayes")
+cc_intraop_res_df |> roc_auc(cc.intraop.ranger, truth = responseENDO, event_level = "second")
+cc_intraop_res_df |> roc_auc(cc.intraop.lasso, truth = responseENDO, event_level = "second")
+cc_intraop_res_df |> roc_auc(cc.intraop.xgboost, truth = responseENDO, event_level = "second")
+cc_intraop_res_df |> roc_auc(cc.intraop.nbayes, truth = responseENDO, event_level = "second")
+
+print("CC Intraop PR-AUC Ranger-Lasso-XGBoost-NBayes")
+cc_intraop_res_df |> pr_auc(cc.intraop.ranger, truth = responseENDO, event_level = "second")
+cc_intraop_res_df |> pr_auc(cc.intraop.lasso, truth = responseENDO, event_level = "second")
+cc_intraop_res_df |> pr_auc(cc.intraop.xgboost, truth = responseENDO, event_level = "second")
+cc_intraop_res_df |> pr_auc(cc.intraop.nbayes, truth = responseENDO, event_level = "second")
+
+print("CC Intraop Brier's Scores Ranger-Lasso-XGBoost-NBayes")
+cc_intraop_res_df |> brier_class(cc.intraop.ranger, truth = responseENDO, event_level = "second")
+cc_intraop_res_df |> brier_class(cc.intraop.lasso, truth = responseENDO, event_level = "second")
+cc_intraop_res_df |> brier_class(cc.intraop.xgboost, truth = responseENDO, event_level = "second")
+cc_intraop_res_df |> brier_class(cc.intraop.nbayes, truth = responseENDO, event_level = "second")
+
+
+## Upsampled Complete Cases -----------------------------------------------------------------------------------------
+rose_intraop_train_df <- ROSE(
+  responseENDO ~ SURGYEAR + GENDER + RACE + ETHNICITY + HTCM + WTKG + PREOP_SMOKING + HTN +
+    DIABETES + PRIOR_CAD + COPD + LIVINGSTATUS + PRIOR_ANEURREP + PRIOR_PTASTENT + PREOP_ASA + PREOP_P2Y +
+    PREOP_STATIN + PREOP_BETABLOCKER + PREOP_ANTICOAGULANT_V2 + PREOP_MAXAAADIA + URGENCY + UNFITOAAA +
+    GENHIST + PRIOR_AORSURG_0 + PRIOR_AORSURG_1 + PRIOR_AORSURG_2 + QUIT_SMKG_DIFF +
+    PRIOR_AORSURG_3 + PRIOR_AORSURG_4 + PRIOR_AORSURG_5 + PRIOR_AORSURG_6 + PRIOR_AORSURG_7 + PRIOR_AORSURG_8 +
+    AORMAINDEV + TOTALPROCTIME + CONTRAST + EBL + RENALARTCOV + FLUOROTIME + CONVTOOPEN +
+    COILOCC_0 + COILOCC_1 + COILOCC_2 + COILOCC_3 + COILOCC_4 + COILOCC_5 + COILOCC_6 + DISTALEMBO +
+    RUCA2 + ADI_NATRANK_MEDIAN + DCI + REGIONID + PRIMARYINSURER + PRIOR_CABG + PRIOR_PCI + PRIOR_BYPASS +
+    PRIOR_CEACAS + PRIOR_CHF + PRIOR_MAJAMP + PREOP_DIALYSIS + PREOP_CREAT + HEMO + PREOP_ACE + HXFAMAAA + PREOP_EF +
+    FUNCSTATUS + PRIOR_CVD + PREOP_DYSRHYTHMIA + INTRAOP_COMPLICATIONS + ILIACARTINJ + ILIACFEMTHROMB +
+    AGECAT + SURGMONTH + SURGWEEKDAY + STRESS + ANESTHESIA + SKINPREP +
+    ACCESS_R + ACCESS_L + PROXAOREXT + ILIACEND_R + ILIACEND_L + NUMDEV_L + DEVEND_L + PLANNEDDEV_1_L,
+  data = cc_intraop_train_df, hmult.majo = 0, hmult.mino = 0
+)$data
+
+
+### Data Splitting --------------------------------------------------------------------------------------------------
+rose_intraop_df_folds <- lapply(cc_intraop_folds, \(x) rose_intraop_train_df[x, ])
+
+rose_intraop_res_df <- cc_intraop_test_df |>
+  select(responseENDO)
+
+xgb.rose_intraop_train_df <- xgb.DMatrix(
+  rose_intraop_train_df |>
+    select(
+      SURGYEAR, GENDER, RACE, ETHNICITY, HTCM, WTKG, PREOP_SMOKING, HTN,
+      DIABETES, PRIOR_CAD, COPD, LIVINGSTATUS, PRIOR_ANEURREP, PRIOR_PTASTENT, PREOP_ASA, PREOP_P2Y,
+      PREOP_STATIN, PREOP_BETABLOCKER, PREOP_ANTICOAGULANT_V2, PREOP_MAXAAADIA, URGENCY, UNFITOAAA,
+      GENHIST, PRIOR_AORSURG_0, PRIOR_AORSURG_1, PRIOR_AORSURG_2, QUIT_SMKG_DIFF,
+      PRIOR_AORSURG_3, PRIOR_AORSURG_4, PRIOR_AORSURG_5, PRIOR_AORSURG_6, PRIOR_AORSURG_7, PRIOR_AORSURG_8,
+      AORMAINDEV, TOTALPROCTIME, CONTRAST, EBL, RENALARTCOV, FLUOROTIME, CONVTOOPEN,
+      COILOCC_0, COILOCC_1, COILOCC_2, COILOCC_3, COILOCC_4, COILOCC_5, COILOCC_6, DISTALEMBO,
+      RUCA2, ADI_NATRANK_MEDIAN, DCI, REGIONID, PRIMARYINSURER, PRIOR_CABG, PRIOR_PCI, PRIOR_BYPASS,
+      PRIOR_CEACAS, PRIOR_CHF, PRIOR_MAJAMP, PREOP_DIALYSIS, PREOP_CREAT, HEMO, PREOP_ACE, HXFAMAAA, PREOP_EF,
+      FUNCSTATUS, PRIOR_CVD, PREOP_DYSRHYTHMIA, INTRAOP_COMPLICATIONS, ILIACARTINJ, ILIACFEMTHROMB,
+      AGECAT, SURGMONTH, SURGWEEKDAY, STRESS, ANESTHESIA, SKINPREP,
+      ACCESS_R, ACCESS_L, PROXAOREXT, ILIACEND_R, ILIACEND_L, NUMDEV_L, DEVEND_L, PLANNEDDEV_1_L
+    ),
+  label = as.numeric(rose_intraop_train_df$responseENDO) - 1
+)
+
+
+### Random Forest ---------------------------------------------------------------------------------------------------
+rose.intraop.ranger.param.grid <- expand.grid(
+  splitrule = c("extratrees"),
+  mtry = c(17, 20, 23),
+  max.depth = c(30, 40, 0),
+  min.node.size = c(14, 16, 18),
+  sample.fraction = c(0.85, 0.90, 0.95),
+  num.trees = c(200)
+)
+
+rose.intraop.ranger.tune <- cv.ranger.tuning(cc_intraop_folds, rose_intraop_df_folds, rose_intraop_train_df,
+  rose.intraop.ranger.param.grid,
+  type = "intraop"
+)
+
+rose.intraop.ranger.ind <- which.max(rose.intraop.ranger.tune$auc)
+
+rose.intraop.ranger.fit <- ranger(
+  responseENDO ~ SURGYEAR + GENDER + RACE + ETHNICITY + HTCM + WTKG + PREOP_SMOKING + HTN +
+    DIABETES + PRIOR_CAD + COPD + LIVINGSTATUS + PRIOR_ANEURREP + PRIOR_PTASTENT + PREOP_ASA + PREOP_P2Y +
+    PREOP_STATIN + PREOP_BETABLOCKER + PREOP_ANTICOAGULANT_V2 + PREOP_MAXAAADIA + URGENCY + UNFITOAAA +
+    GENHIST + PRIOR_AORSURG_0 + PRIOR_AORSURG_1 + PRIOR_AORSURG_2 + QUIT_SMKG_DIFF +
+    PRIOR_AORSURG_3 + PRIOR_AORSURG_4 + PRIOR_AORSURG_5 + PRIOR_AORSURG_6 + PRIOR_AORSURG_7 + PRIOR_AORSURG_8 +
+    AORMAINDEV + TOTALPROCTIME + CONTRAST + EBL + RENALARTCOV + FLUOROTIME + CONVTOOPEN +
+    COILOCC_0 + COILOCC_1 + COILOCC_2 + COILOCC_3 + COILOCC_4 + COILOCC_5 + COILOCC_6 + DISTALEMBO +
+    RUCA2 + ADI_NATRANK_MEDIAN + DCI + REGIONID + PRIMARYINSURER + PRIOR_CABG + PRIOR_PCI + PRIOR_BYPASS +
+    PRIOR_CEACAS + PRIOR_CHF + PRIOR_MAJAMP + PREOP_DIALYSIS + PREOP_CREAT + HEMO + PREOP_ACE + HXFAMAAA + PREOP_EF +
+    FUNCSTATUS + PRIOR_CVD + PREOP_DYSRHYTHMIA + INTRAOP_COMPLICATIONS + ILIACARTINJ + ILIACFEMTHROMB +
+    AGECAT + SURGMONTH + SURGWEEKDAY + STRESS + ANESTHESIA + SKINPREP +
+    ACCESS_R + ACCESS_L + PROXAOREXT + ILIACEND_R + ILIACEND_L + NUMDEV_L + DEVEND_L + PLANNEDDEV_1_L,
+  data = rose_intraop_train_df, probability = TRUE,
+  splitrule = rose.intraop.ranger.tune$splitrule[rose.intraop.ranger.ind],
+  mtry = rose.intraop.ranger.tune$mtry[rose.intraop.ranger.ind],
+  max.depth = rose.intraop.ranger.tune$max.depth[rose.intraop.ranger.ind],
+  min.node.size = rose.intraop.ranger.tune$min.node.size[rose.intraop.ranger.ind],
+  sample.fraction = rose.intraop.ranger.tune$sample.fraction[rose.intraop.ranger.ind],
+  numtrees = 500, importance = "impurity"
+)
+
+rose.intraop.ranger.pred <- (predict(rose.intraop.ranger.fit, data = cc_intraop_test_df)$predictions)[, 2]
+rose_intraop_res_df$rose.intraop.ranger <- as.numeric(rose.intraop.ranger.pred)
+
+
+### Lasso -----------------------------------------------------------------------------------------------------------
+
+x <- model.matrix(
+  responseENDO ~ SURGYEAR + GENDER + RACE + ETHNICITY + HTCM + WTKG + PREOP_SMOKING + HTN +
+    DIABETES + PRIOR_CAD + COPD + LIVINGSTATUS + PRIOR_ANEURREP + PRIOR_PTASTENT + PREOP_ASA + PREOP_P2Y +
+    PREOP_STATIN + PREOP_BETABLOCKER + PREOP_ANTICOAGULANT_V2 + PREOP_MAXAAADIA + URGENCY + UNFITOAAA +
+    GENHIST + PRIOR_AORSURG_0 + PRIOR_AORSURG_1 + PRIOR_AORSURG_2 + QUIT_SMKG_DIFF +
+    PRIOR_AORSURG_3 + PRIOR_AORSURG_4 + PRIOR_AORSURG_5 + PRIOR_AORSURG_6 + PRIOR_AORSURG_7 + PRIOR_AORSURG_8 +
+    AORMAINDEV + TOTALPROCTIME + CONTRAST + EBL + RENALARTCOV + FLUOROTIME + CONVTOOPEN +
+    COILOCC_0 + COILOCC_1 + COILOCC_2 + COILOCC_3 + COILOCC_4 + COILOCC_5 + COILOCC_6 + DISTALEMBO +
+    RUCA2 + ADI_NATRANK_MEDIAN + DCI + REGIONID + PRIMARYINSURER + PRIOR_CABG + PRIOR_PCI + PRIOR_BYPASS +
+    PRIOR_CEACAS + PRIOR_CHF + PRIOR_MAJAMP + PREOP_DIALYSIS + PREOP_CREAT + HEMO + PREOP_ACE + HXFAMAAA + PREOP_EF +
+    FUNCSTATUS + PRIOR_CVD + PREOP_DYSRHYTHMIA + INTRAOP_COMPLICATIONS + ILIACARTINJ + ILIACFEMTHROMB +
+    AGECAT + SURGMONTH + SURGWEEKDAY + STRESS + ANESTHESIA + SKINPREP +
+    ACCESS_R + ACCESS_L + PROXAOREXT + ILIACEND_R + ILIACEND_L + NUMDEV_L + DEVEND_L + PLANNEDDEV_1_L,
+  data = rose_intraop_train_df
+)
+
+y <- rose_intraop_train_df |>
+  pull(responseENDO)
+
+newx <- model.matrix(
+  responseENDO ~ SURGYEAR + GENDER + RACE + ETHNICITY + HTCM + WTKG + PREOP_SMOKING + HTN +
+    DIABETES + PRIOR_CAD + COPD + LIVINGSTATUS + PRIOR_ANEURREP + PRIOR_PTASTENT + PREOP_ASA + PREOP_P2Y +
+    PREOP_STATIN + PREOP_BETABLOCKER + PREOP_ANTICOAGULANT_V2 + PREOP_MAXAAADIA + URGENCY + UNFITOAAA +
+    GENHIST + PRIOR_AORSURG_0 + PRIOR_AORSURG_1 + PRIOR_AORSURG_2 + QUIT_SMKG_DIFF +
+    PRIOR_AORSURG_3 + PRIOR_AORSURG_4 + PRIOR_AORSURG_5 + PRIOR_AORSURG_6 + PRIOR_AORSURG_7 + PRIOR_AORSURG_8 +
+    AORMAINDEV + TOTALPROCTIME + CONTRAST + EBL + RENALARTCOV + FLUOROTIME + CONVTOOPEN +
+    COILOCC_0 + COILOCC_1 + COILOCC_2 + COILOCC_3 + COILOCC_4 + COILOCC_5 + COILOCC_6 + DISTALEMBO +
+    RUCA2 + ADI_NATRANK_MEDIAN + DCI + REGIONID + PRIMARYINSURER + PRIOR_CABG + PRIOR_PCI + PRIOR_BYPASS +
+    PRIOR_CEACAS + PRIOR_CHF + PRIOR_MAJAMP + PREOP_DIALYSIS + PREOP_CREAT + HEMO + PREOP_ACE + HXFAMAAA + PREOP_EF +
+    FUNCSTATUS + PRIOR_CVD + PREOP_DYSRHYTHMIA + INTRAOP_COMPLICATIONS + ILIACARTINJ + ILIACFEMTHROMB +
+    AGECAT + SURGMONTH + SURGWEEKDAY + STRESS + ANESTHESIA + SKINPREP +
+    ACCESS_R + ACCESS_L + PROXAOREXT + ILIACEND_R + ILIACEND_L + NUMDEV_L + DEVEND_L + PLANNEDDEV_1_L,
+  data = cc_intraop_test_df
+)
+
+rose.intraop.lasso.fit <- cv.glmnet(x, y,
+  foldid = cc_intraop_fold_ind, family = "binomial",
+  alpha = 1, lambda = seq(1e-2, 1e-6, length.out = 100)
+)
+
+rose.intraop.lasso.pred <- predict(rose.intraop.lasso.fit, newx = newx, s = "lambda.min", type = "response")
+rose_intraop_res_df$rose.intraop.lasso <- as.numeric(rose.intraop.lasso.pred)
+
+
+### XGBoost ---------------------------------------------------------------------------------------------------------
+
+rose.intraop.param.grid <- expand.grid(
+  max_depth = c(3, 4, 5),
+  min_child_weight = c(1, 2, 3),
+  subsample = c(0.7, 0.75, 0.8),
+  eta = c(0.1, 0.125, 0.15),
+  colsample_bytree = c(0.93, 0.95, 0.97),
+  lambda = c(0.1, 0.15, 0.2),
+  alpha = c(0.05, 0.1, 0.15)
+)
+
+rose.intraop.param.grid$auc <- numeric(nrow(rose.intraop.param.grid))
+
+for (i in 1:nrow(rose.intraop.param.grid)) {
+  parameterList <- rose.intraop.param.grid[i, ]
+  mod <- xgb.cv(
+    data = xgb.rose_intraop_train_df, folds = cc_intraop_folds, nrounds = 50, prediction = TRUE, verbose = 0,
+    params = list(
+      objective = "binary:logistic",
+      max_depth = parameterList[["max_depth"]],
+      min_child_weight = parameterList[["min_child_weight"]],
+      subsample = parameterList[["subsample"]],
+      eta = parameterList[["eta"]],
+      colsample_bytree = parameterList[["colsample_bytree"]],
+      lambda = parameterList[["lambda"]],
+      alpha = parameterList[["alpha"]]
+    )
+  )
+  pred_mod <- mod$cv_predict$pred
+  rose.intraop.param.grid$auc[i] <- as.numeric(
+    (rose_intraop_train_df |>
+      mutate(predCV = as.numeric(pred_mod)) |>
+      roc_auc(predCV, truth = responseENDO, event_level = "second"))[3]
+  )
+}
+
+rose.intraop.param.grid.index <- which.max(rose.intraop.param.grid$auc)
+
+rose.intraop.xgboost <- xgb.train(
+  data = xgb.rose_intraop_train_df, nrounds = 50, verbose = 0,
+  params = list(
+    objective = "binary:logistic",
+    max_depth = rose.intraop.param.grid$max_depth[rose.intraop.param.grid.index],
+    min_child_weight = rose.intraop.param.grid$min_child_weight[rose.intraop.param.grid.index],
+    subsample = rose.intraop.param.grid$subsample[rose.intraop.param.grid.index],
+    eta = rose.intraop.param.grid$eta[rose.intraop.param.grid.index],
+    colsample_bytree = rose.intraop.param.grid$colsample_bytree[rose.intraop.param.grid.index],
+    lambda = rose.intraop.param.grid$lambda[rose.intraop.param.grid.index],
+    alpha = rose.intraop.param.grid$alpha[rose.intraop.param.grid.index]
+  )
+)
+
+rose_intraop_res_df$rose.intraop.xgboost <- as.numeric(predict(rose.intraop.xgboost, newdata = xgb.cc_intraop_test_df, 
+                                                               type = "response"))
+
+
+### Naive Bayes -----------------------------------------------------------------------------------------------------
+
+# rose.intraop.nbayes.tune <- cv.nbayes(cc_intraop_folds, rose_intraop_df_folds, rose_intraop_train_df)
+
+rose.intraop.nbayes.fit <- naive_bayes(
+  responseENDO ~ SURGYEAR + GENDER + RACE + ETHNICITY + HTCM + WTKG + PREOP_SMOKING + HTN +
+    DIABETES + PRIOR_CAD + COPD + LIVINGSTATUS + PRIOR_ANEURREP + PRIOR_PTASTENT + PREOP_ASA + PREOP_P2Y +
+    PREOP_STATIN + PREOP_BETABLOCKER + PREOP_ANTICOAGULANT_V2 + PREOP_MAXAAADIA + URGENCY + UNFITOAAA +
+    GENHIST + PRIOR_AORSURG_0 + PRIOR_AORSURG_1 + PRIOR_AORSURG_2 + QUIT_SMKG_DIFF +
+    PRIOR_AORSURG_3 + PRIOR_AORSURG_4 + PRIOR_AORSURG_5 + PRIOR_AORSURG_6 + PRIOR_AORSURG_7 + PRIOR_AORSURG_8 +
+    AORMAINDEV + TOTALPROCTIME + CONTRAST + EBL + RENALARTCOV + FLUOROTIME + CONVTOOPEN +
+    COILOCC_0 + COILOCC_1 + COILOCC_2 + COILOCC_3 + COILOCC_4 + COILOCC_5 + COILOCC_6 + DISTALEMBO +
+    RUCA2 + ADI_NATRANK_MEDIAN + DCI + REGIONID + PRIMARYINSURER + PRIOR_CABG + PRIOR_PCI + PRIOR_BYPASS +
+    PRIOR_CEACAS + PRIOR_CHF + PRIOR_MAJAMP + PREOP_DIALYSIS + PREOP_CREAT + HEMO + PREOP_ACE + HXFAMAAA + PREOP_EF +
+    FUNCSTATUS + PRIOR_CVD + PREOP_DYSRHYTHMIA + INTRAOP_COMPLICATIONS + ILIACARTINJ + ILIACFEMTHROMB +
+    AGECAT + SURGMONTH + SURGWEEKDAY + STRESS + ANESTHESIA + SKINPREP +
+    ACCESS_R + ACCESS_L + PROXAOREXT + ILIACEND_R + ILIACEND_L + NUMDEV_L + DEVEND_L + PLANNEDDEV_1_L,
+  data = rose_intraop_train_df, laplace = 0.1, usekernel = TRUE
+)
+
+rose_intraop_res_df$rose.intraop.nbayes <- as.numeric(predict(rose.intraop.nbayes.fit, newdata = cc_intraop_test_df, 
+                                                              type = "prob")[, 2])
+
+
+### Model Metrics ---------------------------------------------------------------------------------------------------
+
+pred_cols <- c("rose.intraop.lasso", "rose.intraop.nbayes", "rose.intraop.ranger", "rose.intraop.xgboost")
+
+pos_prop <- cc_intraop_train_df |> 
+  mutate(responseENDO = if_else(responseENDO == "TRUE", 1, 0)) |>
+  pull(responseENDO) |>
+  mean()
+
+
+rose_intraop_res_df <- rose_intraop_res_df |>
+  mutate(
+    across(
+      all_of(pred_cols),
+      ~ factor(
+        .x >= quantile(.x, probs = 1 - pos_prop, na.rm = TRUE),
+        levels = c(FALSE, TRUE),
+        labels = c("FALSE", "TRUE")
+      ),
+      .names = "{.col}_pred"
+    )
+  ) 
+
+print("Rose Intraop Ranger-Lasso-XGBoost-NBayes")
+rose_intraop_res_df |> multi_metric(truth = responseENDO, estimate = rose.intraop.ranger_pred, event_level = "second")
+rose_intraop_res_df |> multi_metric(truth = responseENDO, estimate = rose.intraop.lasso_pred, event_level = "second")
+rose_intraop_res_df |> multi_metric(truth = responseENDO, estimate = rose.intraop.xgboost_pred, event_level = "second")
+rose_intraop_res_df |> multi_metric(truth = responseENDO, estimate = rose.intraop.nbayes_pred, event_level = "second")
+
+print("Rose ROC-AUC Intraop Ranger-Lasso-XGBoost-NBayes")
+rose_intraop_res_df |> roc_auc(rose.intraop.ranger, truth = responseENDO, event_level = "second")
+rose_intraop_res_df |> roc_auc(rose.intraop.lasso, truth = responseENDO, event_level = "second")
+rose_intraop_res_df |> roc_auc(rose.intraop.xgboost, truth = responseENDO, event_level = "second")
+rose_intraop_res_df |> roc_auc(rose.intraop.nbayes, truth = responseENDO, event_level = "second")
+
+print("Rose PR-AUC Intraop Ranger-Lasso-XGBoost-NBayes")
+rose_intraop_res_df |> pr_auc(rose.intraop.ranger, truth = responseENDO, event_level = "second")
+rose_intraop_res_df |> pr_auc(rose.intraop.lasso, truth = responseENDO, event_level = "second")
+rose_intraop_res_df |> pr_auc(rose.intraop.xgboost, truth = responseENDO, event_level = "second")
+rose_intraop_res_df |> pr_auc(rose.intraop.nbayes, truth = responseENDO, event_level = "second")
+
+print("Rose Intraop Brier's Scores Ranger-Lasso-XGBoost-NBayes")
+rose_intraop_res_df |> brier_class(rose.intraop.ranger, truth = responseENDO, event_level = "second")
+rose_intraop_res_df |> brier_class(rose.intraop.lasso, truth = responseENDO, event_level = "second")
+rose_intraop_res_df |> brier_class(rose.intraop.xgboost, truth = responseENDO, event_level = "second")
+rose_intraop_res_df |> brier_class(rose.intraop.nbayes, truth = responseENDO, event_level = "second")
+
+
+# ROC/PR Curves ---------------------------------------------------------------------------------------------------
+
+# Rose Intraop PR
+# p1 <- bind_rows(
+#   rose_intraop_res_df |>
+#     pr_curve(rose.intraop.lasso, truth = responseENDO, event_level = "second") |>
+#     mutate(method = "Lasso Regression"),
+#   rose_intraop_res_df |>
+#     pr_curve(rose.intraop.ranger, truth = responseENDO, event_level = "second") |>
+#     mutate(method = "Random Forest"),
+#   rose_intraop_res_df |>
+#     pr_curve(rose.intraop.xgboost, truth = responseENDO, event_level = "second") |>
+#     mutate(method = "XGBoost"),
+#   rose_intraop_res_df |>
+#     pr_curve(rose.intraop.nbayes, truth = responseENDO, event_level = "second") |>
+#     mutate(method = "Naive Bayes"),
+# ) |>
+#   ggplot(aes(x = recall, y = precision, group = method, color = method)) +
+#   geom_path() +
+#   coord_equal() +
+#   labs(x = "Recall", y = "Precision", color = "Method") +
+#   theme_bw()
+# 
+# ggsave("rose_intraop_PR.png", plot = p1)
+# 
+# # Rose Intraop ROC
+# p2 <- bind_rows(
+#   rose_intraop_res_df |>
+#     roc_curve(rose.intraop.lasso, truth = responseENDO, event_level = "second") |>
+#     mutate(method = "Lasso Regression"),
+#   rose_intraop_res_df |>
+#     roc_curve(rose.intraop.ranger, truth = responseENDO, event_level = "second") |>
+#     mutate(method = "Random Forest"),
+#   rose_intraop_res_df |>
+#     roc_curve(rose.intraop.xgboost, truth = responseENDO, event_level = "second") |>
+#     mutate(method = "XGBoost"),
+#   rose_intraop_res_df |>
+#     roc_curve(rose.intraop.nbayes, truth = responseENDO, event_level = "second") |>
+#     mutate(method = "Naive Bayes"),
+# ) |>
+#   ggplot(aes(x = 1 - specificity, y = sensitivity, group = method, color = method)) +
+#   geom_path() +
+#   coord_equal() +
+#   labs(x = "1 - Specificity (FPR)", y = "Sensitivity (TPR)", color = "Method") +
+#   theme_bw()
+# 
+# ggsave("rose_intraop_ROC.png", plot = p2)
+# 
+# PR CC Pre-Op vs Intra-Op
+auc_labels <- bind_rows(
+  res_df |> pr_auc(cc.lasso,   truth = responseENDO, event_level = "second") |> mutate(method = "Lasso Regression", type = "Pre-Op"),
+  res_df |> pr_auc(cc.ranger,  truth = responseENDO, event_level = "second") |> mutate(method = "Random Forest",   type = "Pre-Op"),
+  res_df |> pr_auc(cc.xgboost, truth = responseENDO, event_level = "second") |> mutate(method = "XGBoost",         type = "Pre-Op"),
+  res_df |> pr_auc(cc.nbayes,  truth = responseENDO, event_level = "second") |> mutate(method = "Naive Bayes",     type = "Pre-Op"),
+  cc_intraop_res_df |> pr_auc(cc.intraop.lasso,   truth = responseENDO, event_level = "second") |> mutate(method = "Lasso Regression", type = "Intra-Op"),
+  cc_intraop_res_df |> pr_auc(cc.intraop.ranger,  truth = responseENDO, event_level = "second") |> mutate(method = "Random Forest",   type = "Intra-Op"),
+  cc_intraop_res_df |> pr_auc(cc.intraop.xgboost, truth = responseENDO, event_level = "second") |> mutate(method = "XGBoost",         type = "Intra-Op"),
+  cc_intraop_res_df |> pr_auc(cc.intraop.nbayes,  truth = responseENDO, event_level = "second") |> mutate(method = "Naive Bayes",     type = "Intra-Op")
+) |>
+  select(method, type, .estimate) |>
+  pivot_wider(names_from = type, values_from = .estimate) |>
+  mutate(label = paste0(method, " (AUC Pre-Op: ", round(`Pre-Op`, 3), " / Intra-Op: ", round(`Intra-Op`, 3), ")"))
+
+color_labels <- setNames(auc_labels$label, auc_labels$method)
+
+p3 <- bind_rows(
+  res_df |>
+    pr_curve(cc.lasso, truth = responseENDO, event_level = "second") |>
+    mutate(method = "Lasso Regression", type = "Pre-Op"),
+  res_df |>
+    pr_curve(cc.ranger, truth = responseENDO, event_level = "second") |>
+    mutate(method = "Random Forest", type = "Pre-Op"),
+  res_df |>
+    pr_curve(cc.xgboost, truth = responseENDO, event_level = "second") |>
+    mutate(method = "XGBoost", type = "Pre-Op"),
+  res_df |>
+    pr_curve(cc.nbayes, truth = responseENDO, event_level = "second") |>
+    mutate(method = "Naive Bayes", type = "Pre-Op"),
+  cc_intraop_res_df |>
+    pr_curve(cc.intraop.lasso, truth = responseENDO, event_level = "second") |>
+    mutate(method = "Lasso Regression", type = "Intra-Op"),
+  cc_intraop_res_df |>
+    pr_curve(cc.intraop.ranger, truth = responseENDO, event_level = "second") |>
+    mutate(method = "Random Forest", type = "Intra-Op"),
+  cc_intraop_res_df |>
+    pr_curve(cc.intraop.xgboost, truth = responseENDO, event_level = "second") |>
+    mutate(method = "XGBoost", type = "Intra-Op"),
+  cc_intraop_res_df |>
+    pr_curve(cc.intraop.nbayes, truth = responseENDO, event_level = "second") |>
+    mutate(method = "Naive Bayes", type = "Intra-Op")
+) |>
+  mutate(method = factor(method, levels = c("XGBoost", "Random Forest", "Lasso Regression", "Naive Bayes"))) |>
+  ggplot(aes(x = recall, y = precision, color = method, linetype = type)) +
+  geom_path() +
+  coord_equal() +
+  scale_color_manual(values = scales::hue_pal()(4), labels = color_labels) +
+  labs(x = "Recall", y = "Precision", color = "Method", linetype = "Data") +
+  guides(color = guide_legend(order = 1), linetype = guide_legend(order = 2)) +
+  theme_bw() +
+  theme(legend.text = element_text(size = 7),
+        legend.title = element_text(size = 8))
+
+ggsave("cc_preop_vs_intraop_PR.png", plot = p3, width = 9, height = 5)
+
+# ROC CC Pre-Op vs Intra-Op
+auc_labels_roc <- bind_rows(
+  res_df |> roc_auc(cc.lasso,   truth = responseENDO, event_level = "second") |> mutate(method = "Lasso Regression", type = "Pre-Op"),
+  res_df |> roc_auc(cc.ranger,  truth = responseENDO, event_level = "second") |> mutate(method = "Random Forest",   type = "Pre-Op"),
+  res_df |> roc_auc(cc.xgboost, truth = responseENDO, event_level = "second") |> mutate(method = "XGBoost",         type = "Pre-Op"),
+  res_df |> roc_auc(cc.nbayes,  truth = responseENDO, event_level = "second") |> mutate(method = "Naive Bayes",     type = "Pre-Op"),
+  cc_intraop_res_df |> roc_auc(cc.intraop.lasso,   truth = responseENDO, event_level = "second") |> mutate(method = "Lasso Regression", type = "Intra-Op"),
+  cc_intraop_res_df |> roc_auc(cc.intraop.ranger,  truth = responseENDO, event_level = "second") |> mutate(method = "Random Forest",   type = "Intra-Op"),
+  cc_intraop_res_df |> roc_auc(cc.intraop.xgboost, truth = responseENDO, event_level = "second") |> mutate(method = "XGBoost",         type = "Intra-Op"),
+  cc_intraop_res_df |> roc_auc(cc.intraop.nbayes,  truth = responseENDO, event_level = "second") |> mutate(method = "Naive Bayes",     type = "Intra-Op")
+) |>
+  select(method, type, .estimate) |>
+  pivot_wider(names_from = type, values_from = .estimate) |>
+  mutate(label = paste0(method, " (AUC Pre-Op: ", round(`Pre-Op`, 3), " / Intra-Op: ", round(`Intra-Op`, 3), ")"))
+
+color_labels_roc <- setNames(auc_labels_roc$label, auc_labels_roc$method)
+
+p4 <- bind_rows(
+  res_df |>
+    roc_curve(cc.lasso, truth = responseENDO, event_level = "second") |>
+    mutate(method = "Lasso Regression", type = "Pre-Op"),
+  res_df |>
+    roc_curve(cc.ranger, truth = responseENDO, event_level = "second") |>
+    mutate(method = "Random Forest", type = "Pre-Op"),
+  res_df |>
+    roc_curve(cc.xgboost, truth = responseENDO, event_level = "second") |>
+    mutate(method = "XGBoost", type = "Pre-Op"),
+  res_df |>
+    roc_curve(cc.nbayes, truth = responseENDO, event_level = "second") |>
+    mutate(method = "Naive Bayes", type = "Pre-Op"),
+  cc_intraop_res_df |>
+    roc_curve(cc.intraop.lasso, truth = responseENDO, event_level = "second") |>
+    mutate(method = "Lasso Regression", type = "Intra-Op"),
+  cc_intraop_res_df |>
+    roc_curve(cc.intraop.ranger, truth = responseENDO, event_level = "second") |>
+    mutate(method = "Random Forest", type = "Intra-Op"),
+  cc_intraop_res_df |>
+    roc_curve(cc.intraop.xgboost, truth = responseENDO, event_level = "second") |>
+    mutate(method = "XGBoost", type = "Intra-Op"),
+  cc_intraop_res_df |>
+    roc_curve(cc.intraop.nbayes, truth = responseENDO, event_level = "second") |>
+    mutate(method = "Naive Bayes", type = "Intra-Op")
+) |>
+  mutate(method = factor(method, levels = c("XGBoost", "Random Forest", "Lasso Regression", "Naive Bayes"))) |>
+  ggplot(aes(x = 1 - specificity, y = sensitivity, color = method, linetype = type)) +
+  geom_path() +
+  coord_equal() +
+  scale_color_manual(values = scales::hue_pal()(4), labels = color_labels_roc) +
+  labs(x = "1 - Specificity (FPR)", y = "Sensitivity (TPR)", color = "Method", linetype = "Data") +
+  guides(color = guide_legend(order = 1), linetype = guide_legend(order = 2)) +
+  theme_bw() +
+  theme(legend.text = element_text(size = 7),
+        legend.title = element_text(size = 8))
+
+ggsave("cc_preop_vs_intraop_ROC.png", plot = p4, width = 9, height = 5)
+
+# PR ROSE Pre-Op vs Intra-Op
+auc_labels_rose <- bind_rows(
+  rose_res_df |> pr_auc(rose.lasso,   truth = responseENDO, event_level = "second") |> mutate(method = "Lasso Regression", type = "Pre-Op"),
+  rose_res_df |> pr_auc(rose.ranger,  truth = responseENDO, event_level = "second") |> mutate(method = "Random Forest",   type = "Pre-Op"),
+  rose_res_df |> pr_auc(rose.xgboost, truth = responseENDO, event_level = "second") |> mutate(method = "XGBoost",         type = "Pre-Op"),
+  rose_res_df |> pr_auc(rose.nbayes,  truth = responseENDO, event_level = "second") |> mutate(method = "Naive Bayes",     type = "Pre-Op"),
+  rose_intraop_res_df |> pr_auc(rose.intraop.lasso,   truth = responseENDO, event_level = "second") |> mutate(method = "Lasso Regression", type = "Intra-Op"),
+  rose_intraop_res_df |> pr_auc(rose.intraop.ranger,  truth = responseENDO, event_level = "second") |> mutate(method = "Random Forest",   type = "Intra-Op"),
+  rose_intraop_res_df |> pr_auc(rose.intraop.xgboost, truth = responseENDO, event_level = "second") |> mutate(method = "XGBoost",         type = "Intra-Op"),
+  rose_intraop_res_df |> pr_auc(rose.intraop.nbayes,  truth = responseENDO, event_level = "second") |> mutate(method = "Naive Bayes",     type = "Intra-Op")
+) |>
+  select(method, type, .estimate) |>
+  pivot_wider(names_from = type, values_from = .estimate) |>
+  mutate(label = paste0(method, " (AUC Pre-Op: ", round(`Pre-Op`, 3), " / Intra-Op: ", round(`Intra-Op`, 3), ")"))
+
+color_labels_rosepr <- setNames(auc_labels_rose$label, auc_labels_rose$method)
+
+p5 <- bind_rows(
+  rose_res_df |>
+    pr_curve(rose.lasso, truth = responseENDO, event_level = "second") |>
+    mutate(method = "Lasso Regression", type = "Pre-Op"),
+  rose_res_df |>
+    pr_curve(rose.ranger, truth = responseENDO, event_level = "second") |>
+    mutate(method = "Random Forest", type = "Pre-Op"),
+  rose_res_df |>
+    pr_curve(rose.xgboost, truth = responseENDO, event_level = "second") |>
+    mutate(method = "XGBoost", type = "Pre-Op"),
+  rose_res_df |>
+    pr_curve(rose.nbayes, truth = responseENDO, event_level = "second") |>
+    mutate(method = "Naive Bayes", type = "Pre-Op"),
+  rose_intraop_res_df |>
+    pr_curve(rose.intraop.lasso, truth = responseENDO, event_level = "second") |>
+    mutate(method = "Lasso Regression", type = "Intra-Op"),
+  rose_intraop_res_df |>
+    pr_curve(rose.intraop.ranger, truth = responseENDO, event_level = "second") |>
+    mutate(method = "Random Forest", type = "Intra-Op"),
+  rose_intraop_res_df |>
+    pr_curve(rose.intraop.xgboost, truth = responseENDO, event_level = "second") |>
+    mutate(method = "XGBoost", type = "Intra-Op"),
+  rose_intraop_res_df |>
+    pr_curve(rose.intraop.nbayes, truth = responseENDO, event_level = "second") |>
+    mutate(method = "Naive Bayes", type = "Intra-Op")
+) |>
+  mutate(method = factor(method, levels = c("XGBoost", "Random Forest", "Lasso Regression", "Naive Bayes"))) |>
+  ggplot(aes(x = recall, y = precision, color = method, linetype = type)) +
+  geom_path() +
+  coord_equal() +
+  scale_color_manual(values = scales::hue_pal()(4), labels = color_labels_rosepr) +
+  labs(x = "Recall", y = "Precision", color = "Method", linetype = "Data") +
+  guides(color = guide_legend(order = 1), linetype = guide_legend(order = 2)) +
+  theme_bw() +
+  theme(legend.text = element_text(size = 7),
+        legend.title = element_text(size = 8))
+
+ggsave("rose_preop_vs_intraop_PR.png", plot = p5, width = 9, height = 5)
+
+# ROC ROSE Pre-Op vs Intra-Op
+auc_labels_roc_rose <- bind_rows(
+  rose_res_df |> roc_auc(rose.lasso,   truth = responseENDO, event_level = "second") |> mutate(method = "Lasso Regression", type = "Pre-Op"),
+  rose_res_df |> roc_auc(rose.ranger,  truth = responseENDO, event_level = "second") |> mutate(method = "Random Forest",   type = "Pre-Op"),
+  rose_res_df |> roc_auc(rose.xgboost, truth = responseENDO, event_level = "second") |> mutate(method = "XGBoost",         type = "Pre-Op"),
+  rose_res_df |> roc_auc(rose.nbayes,  truth = responseENDO, event_level = "second") |> mutate(method = "Naive Bayes",     type = "Pre-Op"),
+  rose_intraop_res_df |> roc_auc(rose.intraop.lasso,   truth = responseENDO, event_level = "second") |> mutate(method = "Lasso Regression", type = "Intra-Op"),
+  rose_intraop_res_df |> roc_auc(rose.intraop.ranger,  truth = responseENDO, event_level = "second") |> mutate(method = "Random Forest",   type = "Intra-Op"),
+  rose_intraop_res_df |> roc_auc(rose.intraop.xgboost, truth = responseENDO, event_level = "second") |> mutate(method = "XGBoost",         type = "Intra-Op"),
+  rose_intraop_res_df |> roc_auc(rose.intraop.nbayes,  truth = responseENDO, event_level = "second") |> mutate(method = "Naive Bayes",     type = "Intra-Op")
+) |>
+  select(method, type, .estimate) |>
+  pivot_wider(names_from = type, values_from = .estimate) |>
+  mutate(label = paste0(method, " (AUC Pre-Op: ", round(`Pre-Op`, 3), " / Intra-Op: ", round(`Intra-Op`, 3), ")"))
+
+color_labels_roc_rose <- setNames(auc_labels_roc_rose$label, auc_labels_roc_rose$method)
+
+p6 <- bind_rows(
+  rose_res_df |>
+    roc_curve(rose.lasso, truth = responseENDO, event_level = "second") |>
+    mutate(method = "Lasso Regression", type = "Pre-Op"),
+  rose_res_df |>
+    roc_curve(rose.ranger, truth = responseENDO, event_level = "second") |>
+    mutate(method = "Random Forest", type = "Pre-Op"),
+  rose_res_df |>
+    roc_curve(rose.xgboost, truth = responseENDO, event_level = "second") |>
+    mutate(method = "XGBoost", type = "Pre-Op"),
+  rose_res_df |>
+    roc_curve(rose.nbayes, truth = responseENDO, event_level = "second") |>
+    mutate(method = "Naive Bayes", type = "Pre-Op"),
+  rose_intraop_res_df |>
+    roc_curve(rose.intraop.lasso, truth = responseENDO, event_level = "second") |>
+    mutate(method = "Lasso Regression", type = "Intra-Op"),
+  rose_intraop_res_df |>
+    roc_curve(rose.intraop.ranger, truth = responseENDO, event_level = "second") |>
+    mutate(method = "Random Forest", type = "Intra-Op"),
+  rose_intraop_res_df |>
+    roc_curve(rose.intraop.xgboost, truth = responseENDO, event_level = "second") |>
+    mutate(method = "XGBoost", type = "Intra-Op"),
+  rose_intraop_res_df |>
+    roc_curve(rose.intraop.nbayes, truth = responseENDO, event_level = "second") |>
+    mutate(method = "Naive Bayes", type = "Intra-Op")
+) |>
+  mutate(method = factor(method, levels = c("XGBoost", "Random Forest", "Lasso Regression", "Naive Bayes"))) |>
+  ggplot(aes(x = 1 - specificity, y = sensitivity, color = method, linetype = type)) +
+  geom_path() +
+  coord_equal() +
+  scale_color_manual(values = scales::hue_pal()(4), labels = color_labels_roc_rose) +
+  labs(x = "1 - Specificity (FPR)", y = "Sensitivity (TPR)", color = "Method", linetype = "Data") +
+  guides(color = guide_legend(order = 1), linetype = guide_legend(order = 2)) +
+  theme_bw() +
+  theme(legend.text = element_text(size = 7),
+        legend.title = element_text(size = 8))
+
+ggsave("rose_preop_vs_intraop_ROC.png", plot = p6, width = 9, height = 5)
+
+
+# Get Parameters --------------------------------------------------------------------------------------------------
+cc.ranger.tune[cc.ranger.ind, ]           # Pre-Op CC Random Forest
+param.grid[param.grid.index, ]            # Pre-Op CC XGBoost
+
+rose.ranger.tune[rose.ranger.ind, ]       # Pre-Op ROSE Random Forest
+rose.param.grid[rose.param.grid.index, ]  # Pre-Op ROSE XGBoost
+
+cc.intraop.ranger.tune[cc.intraop.ranger.ind, ]           # Intra-Op CC Random Forest
+cc.intraop.param.grid[cc.intraop.param.grid.index, ]      # Intra-Op CC XGBoost
+
+rose.intraop.ranger.tune[rose.intraop.ranger.ind, ]      # Intra-Op ROSE Random Forest
+rose.intraop.param.grid[rose.intraop.param.grid.index, ]  # Intra-Op ROSE XGBoost
+
+# save.image(file = "06_04_2026_Endoleak_Results.RData")
+
